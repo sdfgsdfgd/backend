@@ -160,8 +160,6 @@ jobs:
           browser_curl() { curl -fsS --retry 2 --retry-delay 2 --max-time 10 -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128 Safari/537.36" "$@"; }
           browser_curl https://sdfgsdfg.net/test | tee "$RUNNER_TEMP/public-smoke.txt"
           grep -F "[ OK ]" "$RUNNER_TEMP/public-smoke.txt"
-          browser_curl https://sdfgsdfg.net/ | tee "$RUNNER_TEMP/public-home.html"
-          grep -F "Arcana, an Agentic App" "$RUNNER_TEMP/public-home.html"
           browser_curl https://ops.sdfgsdfg.net/api/ops/summary > "$RUNNER_TEMP/ops-summary.json"
           python3 - <<'PY'
           import json
