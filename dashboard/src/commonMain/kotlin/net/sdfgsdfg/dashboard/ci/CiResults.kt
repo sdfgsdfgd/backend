@@ -176,12 +176,12 @@ private fun CiRepoCard(repo: RepoHealthDto, generatedAtMs: Long, modifier: Modif
     val shape = RoundedCornerShape(8.dp)
     Column(
         modifier = modifier
-            .glassSurface(shape, accent, glowAlpha = if (ci != null && !working && repair == null) 0f else 0.09f, borderAlpha = 0.32f)
+            .glassSurface(shape, accent, glowAlpha = 0.09f, borderAlpha = 0.32f)
             .padding(15.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (working && repair == null) ActivityDot(accent) else StatusDot(if (repair != null) OpsStatusDto.WIP else status)
+            StatusDot(status, ciRunning = working && repair == null)
             Column(modifier = Modifier.weight(1f)) {
                 Text(repo.name, color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(repo.ciRole(), color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -191,13 +191,6 @@ private fun CiRepoCard(repo: RepoHealthDto, generatedAtMs: Long, modifier: Modif
         if (repo.id == "server_py") ServerPyRows(repo, runs, generatedAtMs) else TestClassificationPanel(repo, runs, generatedAtMs)
     }
 }
-
-private val ciOrange = Color(0xFFFFA052)
-
-@Composable
-private fun ActivityDot(color: Color) = Box(
-    Modifier.size(8.dp).background(color, RoundedCornerShape(50)),
-)
 
 @Composable
 private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now: Long) {
@@ -232,7 +225,7 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
                 else -> receipt?.cases?.firstOrNull { it.status == OpsStatusDto.FAIL }?.name
             }).joinToString(" · ")
     key(repo.id, "ci") {
-        CiDisclosure("CI", ciLabel, description, if (live != null) ciOrange else status.color()) {
+        CiDisclosure("CI", ciLabel, description, if (live != null) OpsStatusDto.WIP else status, ciRunning = live != null) {
             ci.running.forEach { activity ->
                 val timing = listOfNotNull(
                     activity.timestampMs?.let { "Stage started ${it.relativeFrom(now)} ago" },
@@ -258,17 +251,17 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             lastRepair != null -> "${if (lastRepair == lastFailure) "Last failure" else "Last repair"} · ${lastRepair.label} · ${lastRepair.date}"
             else -> "No recorded repairs"
         }
-        val color = when {
-            repair == null -> muted
-            repair.active -> OpsStatusDto.WIP.color()
-            repair.successful -> green
-            else -> OpsStatusDto.FAIL.color()
+        val zenStatus = when {
+            repair == null -> OpsStatusDto.UNKNOWN
+            repair.active -> OpsStatusDto.WIP
+            repair.successful -> OpsStatusDto.OK
+            else -> OpsStatusDto.FAIL
         }
-        CiDisclosure("Zen repair", label, subtitle, color) {
+        CiDisclosure("Zen repair", label, subtitle, zenStatus) {
             if (repair != null) key(repair.id) { ZenOutcome(repair) }
             ci.repairs.filter { it.id != repair?.id }.forEach { past ->
                 key(past.id) {
-                    CiDisclosure(past.date, past.label, "", if (past.successful) green else OpsStatusDto.FAIL.color()) { ZenOutcome(past) }
+                    CiDisclosure(past.date, past.label, "", if (past.successful) OpsStatusDto.OK else OpsStatusDto.FAIL) { ZenOutcome(past) }
                 }
             }
             if (ci.repairs.isEmpty()) Text("No repair history available", color = muted, fontSize = 10.sp)
@@ -277,13 +270,16 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
 }
 
 @Composable
-private fun CiDisclosure(title: String, value: String, detail: String, color: Color, initiallyExpanded: Boolean = false, content: @Composable () -> Unit) {
+private fun CiDisclosure(title: String, value: String, detail: String, status: OpsStatusDto, initiallyExpanded: Boolean = false,
+    ciRunning: Boolean = false, content: @Composable () -> Unit,
+) {
+    val color = if (ciRunning) ciOrange else status.color()
     var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
     val shape = RoundedCornerShape(7.dp)
     Column(Modifier.fillMaxWidth().border(1.dp, color.copy(alpha = 0.30f), shape)) {
         Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(9.dp),
             horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-            ActivityDot(color)
+            StatusDot(status, ciRunning = ciRunning)
             Column(Modifier.weight(1f)) {
                 Text(title, color = text, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 if (detail.isNotBlank()) Text(detail, color = muted, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -642,7 +638,7 @@ private fun ModelSelectorEvidence(artifact: TestArtifactDto) {
 private fun SelectorFamilyCard(family: String, cases: List<TestCaseDto>) {
     val status = cases.map { it.status }.layerStatus()
     val count = "${cases.count { it.status == OpsStatusDto.OK }}/${cases.size}"
-    CiDisclosure(family, count, "", status.color(), initiallyExpanded = status == OpsStatusDto.FAIL) {
+    CiDisclosure(family, count, "", status, initiallyExpanded = status == OpsStatusDto.FAIL) {
         cases.forEach { case ->
             val effort = case.name.substringAfter(" / ", missingDelimiterValue = case.name)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -4,4 +4,4 @@ import androidx.compose.runtime.Composable
 import net.sdfgsdfg.data.model.OpsStatusDto
 
 @Composable
-internal expect fun PlatformStatusDot(status: OpsStatusDto)
+internal expect fun PlatformStatusDot(status: OpsStatusDto, ciRunning: Boolean)

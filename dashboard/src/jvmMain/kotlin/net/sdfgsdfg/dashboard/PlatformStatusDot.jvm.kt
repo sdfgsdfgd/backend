@@ -15,9 +15,9 @@ import androidx.compose.ui.unit.dp
 import net.sdfgsdfg.data.model.OpsStatusDto
 
 @Composable
-internal actual fun PlatformStatusDot(status: OpsStatusDto) {
+internal actual fun PlatformStatusDot(status: OpsStatusDto, ciRunning: Boolean) {
     val glow = if (status == OpsStatusDto.OK || status == OpsStatusDto.FAIL) 0.65f else 0.20f
-    val color = status.color()
+    val color = if (ciRunning) ciOrange else status.color()
     val fullGlow = status == OpsStatusDto.OK || status == OpsStatusDto.FAIL
     val inactiveGlow = if (fullGlow) 1f else 0.5f
     Box(

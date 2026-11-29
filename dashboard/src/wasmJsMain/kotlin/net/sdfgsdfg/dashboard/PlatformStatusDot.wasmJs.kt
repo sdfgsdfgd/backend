@@ -31,7 +31,7 @@ private class StatusLightPlacement(
 )
 
 @Composable
-internal actual fun PlatformStatusDot(status: OpsStatusDto) {
+internal actual fun PlatformStatusDot(status: OpsStatusDto, ciRunning: Boolean) {
     val id = remember { "ops-status-light-${statusLightSeed++}" }
     val density = LocalDensity.current.density
     val placement = remember { StatusLightPlacement() }
@@ -60,7 +60,7 @@ internal actual fun PlatformStatusDot(status: OpsStatusDto) {
     ) {}
 
     SideEffect {
-        statusLight(id).className = "ops-status-light ${status.lightClass()}"
+        statusLight(id).className = "ops-status-light ${status.lightClass()}" + if (ciRunning) " ci-running" else ""
     }
     DisposableEffect(id) {
         statusLight(id)

@@ -68,6 +68,7 @@ internal val muted = Color(0xFF92A0B2)
 internal val text = Color(0xFFE8ECF2)
 internal val cyan = Color(0xFF75D4FF)
 internal val green = Color(0xFF5CE58B)
+internal val ciOrange = Color(0xFFFFA052)
 internal val amber = Color(0xFFFFC86B)
 internal val rose = Color(0xFFFF7474)
 internal val ritualPurple = Color(0xFF463762)
@@ -258,7 +259,7 @@ internal fun AgePill(timestampMs: Long, generatedAtMs: Long) {
 }
 
 @Composable
-internal fun StatusDot(status: OpsStatusDto) {
+internal fun StatusDot(status: OpsStatusDto, ciRunning: Boolean = false) {
     // Compose/Wasm reference only: continuous Canvas radial-gradient animation caused global frame jank.
     // val transition = rememberInfiniteTransition(label = "status-dot")
     // val glow by transition.animateFloat(
@@ -373,7 +374,7 @@ internal fun StatusDot(status: OpsStatusDto) {
      *     }
      * }
      */
-    PlatformStatusDot(status)
+    PlatformStatusDot(status, ciRunning)
 }
 
 internal fun issueSourceBreakdown(issues: List<IssueSummaryDto>): String = issues
