@@ -87,6 +87,19 @@ internal class ServerPyCi {
         val verification = status["verification"] as? JsonObject
         val problems = buildList {
             status.string("error")?.let(::add)
+            if (agent?.string("verdict") != "INVALID") {
+                agent?.string("summary")?.takeUnless { it == status.string("summary") }?.let(::add)
+            } else if (state == "failed_codex" && agent.string("exit_code") != "124") {
+                // Codex can reject a model before it writes a structured handoff.
+                val stdout = dir.resolve("attempt-${status.string("attempt")}/codex.stdout.log")
+                if (stdout.isFile) stdout.useLines { lines ->
+                    lines.filter { it.startsWith("{\"type\":\"error\"") }.forEach { line ->
+                        val message = runCatching { json.parseToJsonElement(line).jsonObject.string("message") }.getOrNull()
+                        val error = message?.let { runCatching { json.parseToJsonElement(it).jsonObject["error"] as? JsonObject }.getOrNull() }
+                        error?.string("message")?.let(::add)
+                    }
+                }
+            }
             (agent?.get("blockers") as? JsonArray)?.mapNotNullTo(this) { (it as? JsonPrimitive)?.contentOrNull }
             (agent?.get("discoveries") as? JsonArray)?.filterIsInstance<JsonObject>()
                 ?.filter { it.string("resolution") == "unresolved" }?.forEach { add(listOfNotNull(it.string("label"), it.string("reason")).joinToString(": ")) }
