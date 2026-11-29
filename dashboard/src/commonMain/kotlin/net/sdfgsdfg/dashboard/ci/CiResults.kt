@@ -214,6 +214,7 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
     } == true
     val last = receipt?.let { "${it.casePassCount}/${it.caseCount}" }
     val status = runs.map { it.status }.worstStatus()
+    val showRepair = ci.activeRepair != null || status == OpsStatusDto.FAIL || status == OpsStatusDto.WARN
     val ciLabel = if (live != null) "In Progress" else last ?: status.name
     val stage = when (live?.detail) {
         "waiting_for_revision" -> "Waiting for deployment"
@@ -246,15 +247,19 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             }?.let { Text(it, color = text, fontSize = 11.sp) }
             if (receipt?.retried == true) Text("Retried during this run", color = muted, fontSize = 10.sp)
             TestClassificationPanel(repo, runs, now)
+            if (!showRepair && ci.repairs.isNotEmpty()) key(repo.id, "zen-history") {
+                CiDisclosure("Zen history", ci.repairs.size.toString(), "", OpsStatusDto.UNKNOWN) { ZenHistory(ci.repairs) }
+            }
         }
     }
-    key(repo.id, "zen") {
+    if (showRepair) key(repo.id, "zen") {
         val lastFailure = ci.repairs.firstOrNull { !it.active && !it.successful }
         val lastRepair = if (status == OpsStatusDto.FAIL) lastFailure ?: ci.repairs.firstOrNull() else ci.repairs.firstOrNull()
-        val label = repair?.label ?: if (quota && live == null) "Quota · skipped" else "Idle"
+        val label = repair?.label ?: if (quota && live == null) "Skipped · quota" else "No repair triggered"
         val subtitle = when {
             repair != null -> listOfNotNull(repair.date, if (repair.workflow != workflow) "Earlier workflow" else null).joinToString(" · ")
             lastRepair != null -> "${if (lastRepair == lastFailure) "Last failure" else "Last repair"} · ${lastRepair.label} · ${lastRepair.date}"
+            repo.serverPyCi == null -> "Repair history unavailable"
             else -> "No recorded repairs"
         }
         val zenStatus = when {
@@ -265,12 +270,16 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
         }
         CiDisclosure("Zen repair", label, subtitle, zenStatus) {
             if (repair != null) key(repair.id) { ZenOutcome(repair) }
-            ci.repairs.filter { it.id != repair?.id }.forEach { past ->
-                key(past.id) {
-                    CiDisclosure(past.date, past.label, "", if (past.successful) OpsStatusDto.OK else OpsStatusDto.FAIL) { ZenOutcome(past) }
-                }
-            }
-            if (ci.repairs.isEmpty()) Text("No repair history available", color = muted, fontSize = 10.sp)
+            ZenHistory(ci.repairs.filter { it.id != repair?.id })
+        }
+    }
+}
+
+@Composable
+private fun ZenHistory(repairs: List<ZenRepairDto>) {
+    repairs.forEach { past ->
+        key(past.id) {
+            CiDisclosure(past.date, past.label, "", if (past.successful) OpsStatusDto.OK else OpsStatusDto.FAIL) { ZenOutcome(past) }
         }
     }
 }
