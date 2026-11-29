@@ -253,7 +253,7 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             if (receipt?.retried == true) Text("Retried during this run", color = muted, fontSize = 10.sp)
             TestClassificationPanel(repo, runs, now)
             if (!showRepair && ci.repairs.isNotEmpty()) key(repo.id, "zen-history") {
-                CiDisclosure("Zen history", ci.repairs.size.toString(), "", OpsStatusDto.UNKNOWN) { ZenHistory(ci.repairs) }
+                CiDisclosure("ZeN history", ci.repairs.size.toString(), "", OpsStatusDto.UNKNOWN) { ZenHistory(ci.repairs) }
             }
         }
     }
@@ -273,7 +273,7 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             repair.successful -> OpsStatusDto.OK
             else -> OpsStatusDto.FAIL
         }
-        CiDisclosure("Zen repair", label, subtitle, zenStatus) {
+        CiDisclosure("ZeN", label, subtitle, zenStatus) {
             if (repair != null) key(repair.id) { ZenOutcome(repair) }
             ZenHistory(ci.repairs.filter { it.id != repair?.id })
         }
@@ -319,17 +319,29 @@ private fun CiDisclosure(title: String, value: String, detail: String, status: O
 @Composable
 private fun ZenOutcome(run: ZenRepairDto) {
     var detailsOpen by rememberSaveable(run.id) { mutableStateOf(false) }
-    val trigger = run.trigger.orEmpty()
-    val reason = when {
-        trigger.contains("ask_deepseek_single") && trigger.contains("no-assistant-activity") ->
-            "DeepSeek did not start a response."
+    val trigger = run.trigger?.takeIf(String::isNotBlank)?.let {
+        when {
+            it.contains("ask_deepseek_single") && it.contains("no-assistant-activity") -> "DeepSeek response timed out."
+            it.contains("ask_gpt_single") && it.contains("stage=select_model") -> "ChatGPT model selection timed out."
+            else -> it
+        }
+    }
+    val outcome = when {
+        run.active -> null
+        run.state == "failed_codex" && run.exitCode == 124 -> "ZeN reached its execution deadline."
         run.state == "gave_up_unresolved" && run.reasons.any { it.contains("quota", ignoreCase = true) } ->
             "DeepSeek quota blocked verification."
-        run.state == "failed_codex" && run.exitCode != 124 -> run.reasons.firstOrNull() ?: run.summary
-        else -> run.summary ?: run.reasons.firstOrNull() ?: run.trigger
+        run.state == "failed_codex" -> run.reasons.firstOrNull() ?: run.summary
+        else -> run.summary ?: run.reasons.firstOrNull()
     }
-    reason?.takeIf(String::isNotBlank)?.let {
-        Text(it, color = text, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    val explanation = listOfNotNull(trigger?.let { "Trigger" to it }, outcome?.let { "Outcome" to it })
+    if (explanation.isNotEmpty()) Column {
+        explanation.forEach { (label, value) ->
+            Text(buildAnnotatedString {
+                withStyle(SpanStyle(color = muted, fontWeight = FontWeight.Bold)) { append("$label  ") }
+                append(value)
+            }, color = text, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
     }
     val metadata = listOfNotNull(
         run.seconds?.let { (it * 1000).durationLabel() }, run.exitCode?.let { "Exit $it" },
