@@ -419,6 +419,7 @@ data class ZenRepairDto(
     val workflow: String? = null,
     val revision: String? = null,
     val trigger: String? = null,
+    val deepSeekQuotaNotice: String? = null,
     val summary: String? = null,
     val reasons: List<String> = emptyList(),
     val changes: List<String> = emptyList(),

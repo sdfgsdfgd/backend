@@ -214,9 +214,10 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             ?: ci.repairs.firstOrNull { completed.zenRunId == null && it.workflow != null && it.workflow == completed.workflowUrl }
     }
     val repair = ci.activeRepair ?: associated
-    val quota = receipt?.cases?.any {
+    val quotaNotice = receipt?.cases?.firstOrNull {
         it.status == OpsStatusDto.FAIL && it.name.startsWith("DeepSeek") && it.note.orEmpty().contains("usage limit reached", true)
-    } == true
+    }?.note
+    val quota = quotaNotice != null
     val last = receipt?.let { "${it.casePassCount}/${it.caseCount}" }
     val status = runs.map { it.status }.worstStatus()
     val showRepair = ci.activeRepair != null || status == OpsStatusDto.FAIL || status == OpsStatusDto.WARN
@@ -260,7 +261,7 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
     if (showRepair) key(repo.id, "zen") {
         val lastFailure = ci.repairs.firstOrNull { !it.active && !it.successful }
         val lastRepair = if (status == OpsStatusDto.FAIL) lastFailure ?: ci.repairs.firstOrNull() else ci.repairs.firstOrNull()
-        val label = repair?.label ?: if (quota && live == null) "Skipped · quota" else "No repair triggered"
+        val label = repair?.label ?: if (quota && live == null) "Skipped · DeepSeek quota" else "No repair triggered"
         val subtitle = when {
             repair != null -> listOfNotNull(repair.date, if (repair.workflow != workflow) "Earlier workflow" else null).joinToString(" · ")
             lastRepair != null -> "${if (lastRepair == lastFailure) "Last failure" else "Last repair"} · ${lastRepair.label} · ${lastRepair.date}"
@@ -274,6 +275,9 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             else -> OpsStatusDto.FAIL
         }
         CiDisclosure("ZeN", label, subtitle, zenStatus) {
+            if (quotaNotice != null && live == null && receipt?.zenPresent == false) {
+                Text(quotaNotice, color = muted, fontSize = 10.sp, lineHeight = 13.sp)
+            }
             if (repair != null) key(repair.id) { ZenOutcome(repair) }
             ZenHistory(ci.repairs.filter { it.id != repair?.id })
         }
@@ -321,7 +325,9 @@ private fun ZenOutcome(run: ZenRepairDto) {
     var detailsOpen by rememberSaveable(run.id) { mutableStateOf(false) }
     val trigger = run.trigger?.takeIf(String::isNotBlank)?.let {
         when {
-            it.contains("ask_deepseek_single") && it.contains("no-assistant-activity") -> "DeepSeek response timed out."
+            it.contains("ask_deepseek_single") && it.contains("no-assistant-activity") ->
+                if (run.deepSeekQuotaNotice != null) "DeepSeek response timed out. Repair evidence confirmed the quota was reached."
+                else "DeepSeek response timed out."
             it.contains("ask_gpt_single") && it.contains("stage=select_model") -> "ChatGPT model selection timed out."
             else -> it
         }
@@ -361,7 +367,8 @@ private fun ZenOutcome(run: ZenRepairDto) {
     }
     if (detailsOpen) SelectionContainer {
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            val facts = listOfNotNull(run.trigger?.let { "Trigger" to it }, run.summary?.let { "Outcome" to it }) +
+            val facts = listOfNotNull(run.trigger?.let { "Trigger" to it }, run.summary?.let { "Outcome" to it },
+                run.deepSeekQuotaNotice?.let { "Provider notice" to it }) +
                 run.reasons.map { "Reason" to it } +
                 listOfNotNull(run.revision?.let { "Revision" to it }, run.changes.takeIf { it.isNotEmpty() }?.let { "Files" to it.joinToString("\n") })
             facts.distinctBy { it.second }.forEach { (label, value) ->

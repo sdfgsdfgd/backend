@@ -86,6 +86,14 @@ internal class ServerPyCi {
         val dir = zenAutofixStatusFile.parentFile.resolve(id.removePrefix("autofix-"))
         val launch = dir.resolve("autofix-context.json").obj()
         val context = launch?.get("selftest_context") as? JsonObject
+        val attempt = status.string("attempt")?.toIntOrNull()
+        val recovery = attempt?.let { dir.resolve("attempt-$it/recovery-receipt.json").obj() }
+            ?.takeIf { it.string("run_id") == id }
+        // Only a typed provider error captured for this repair can qualify a historical timeout.
+        val quotaNotice = sequenceOf(context?.get("failure_evidence"), recovery?.get("failure_captures"))
+            .filterIsInstance<JsonArray>().flatMap { it.asSequence() }.filterIsInstance<JsonObject>()
+            .filter { it.string("phase") == "deepseek_query" }.mapNotNull { it.string("error") }
+            .firstOrNull { it.startsWith("DeepSeekQuotaError: ") }?.substringAfter(": ")
         val agent = status["codex"] as? JsonObject
         val verification = status["verification"] as? JsonObject
         val problems = buildList {
@@ -117,7 +125,7 @@ internal class ServerPyCi {
             trigger = context?.string("raw_error")?.takeIf { it.isNotBlank() } ?: launch?.string("extra_text")?.lineSequence()?.firstOrNull { it.isNotBlank() } ?: status.string("reason"),
             summary = status.string("summary") ?: agent?.string("summary"), reasons = problems,
             changes = ((status["git"] as? JsonObject)?.get("changed_files") as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
-            attempt = status.string("attempt")?.toIntOrNull(), exitCode = agent?.string("exit_code")?.toIntOrNull(),
+            deepSeekQuotaNotice = quotaNotice, attempt = attempt, exitCode = agent?.string("exit_code")?.toIntOrNull(),
             seconds = agent?.string("duration_sec")?.toDoubleOrNull(), published = (status["git"] as? JsonObject)?.string("pushed")?.toBooleanStrictOrNull(),
             verified = verification?.string("ok")?.toBooleanStrictOrNull(),
         )
