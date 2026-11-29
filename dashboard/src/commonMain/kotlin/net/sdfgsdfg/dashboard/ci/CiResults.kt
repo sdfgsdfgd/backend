@@ -25,6 +25,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -292,7 +294,7 @@ private fun CiDisclosure(title: String, value: String, detail: String, status: O
     var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
     val shape = RoundedCornerShape(7.dp)
     Column(Modifier.fillMaxWidth().border(1.dp, color.copy(alpha = 0.30f), shape)) {
-        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(horizontal = 9.dp, vertical = 8.dp),
+        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(horizontal = 9.dp, vertical = if (detail.isEmpty()) 3.dp else 8.dp),
             horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
             StatusDot(status, ciRunning = ciRunning)
             Column(Modifier.weight(1f)) {
@@ -309,16 +311,47 @@ private fun CiDisclosure(title: String, value: String, detail: String, status: O
 
 @Composable
 private fun ZenOutcome(run: ZenRepairDto) {
-    val metadata = listOfNotNull(run.attempt?.let { "Attempt $it" }, run.seconds?.let { (it * 1000).durationLabel() },
-        run.exitCode?.let { "Exit $it" }, run.published?.let { if (it) "Published" else "Unpublished" },
-        run.verified?.let { if (it) "Verification passed" else "Verification failed" })
-    if (metadata.isNotEmpty()) Text(metadata.joinToString(" · "), color = muted, fontSize = 10.sp)
-    listOfNotNull(run.trigger?.let { "Trigger · $it" }, run.summary?.let { "Outcome · $it" }).plus(run.reasons).filter(String::isNotBlank).distinct().forEach {
-        Text(it, color = text, fontSize = 11.sp, lineHeight = 15.sp)
+    var detailsOpen by rememberSaveable(run.id) { mutableStateOf(false) }
+    val trigger = run.trigger.orEmpty()
+    val reason = when {
+        trigger.contains("ask_deepseek_single") && trigger.contains("no-assistant-activity") ->
+            "DeepSeek did not start a response."
+        run.state == "gave_up_unresolved" && run.reasons.any { it.contains("quota", ignoreCase = true) } ->
+            "DeepSeek quota blocked verification."
+        run.state == "failed_codex" && run.exitCode != 124 -> run.reasons.firstOrNull() ?: run.summary
+        else -> run.summary ?: run.reasons.firstOrNull() ?: run.trigger
     }
-    if (run.changes.isNotEmpty()) Text("Changed files · " + run.changes.joinToString(", "), color = muted, fontSize = 10.sp)
-    run.revision?.let { Text("Revision ${it.take(7)}", color = muted, fontSize = 10.sp) }
-    run.workflow?.let { EvidenceLink("Originating CI run", it) }
+    reason?.takeIf(String::isNotBlank)?.let {
+        Text(it, color = text, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+    val metadata = listOfNotNull(
+        run.seconds?.let { (it * 1000).durationLabel() }, run.exitCode?.let { "Exit $it" },
+        run.published?.let { if (it) "Published" else "Unpublished" }, run.attempt?.let { "Attempt $it" },
+        run.verified?.let { if (it) "Verification passed" else "Verification failed" },
+    )
+    if (metadata.isNotEmpty()) Text(metadata.joinToString(" · "), color = muted, fontSize = 10.sp, lineHeight = 13.sp)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val files = run.changes.size
+        val detailLabel = if (files == 0) "Details" else "Details · $files " + if (files == 1) "file" else "files"
+        Text(detailLabel + if (detailsOpen) " ▾" else " ▸",
+            Modifier.weight(1f).clickable { detailsOpen = !detailsOpen }.padding(vertical = 3.dp),
+            color = cyan, fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold)
+        run.workflow?.let { EvidenceLink("CI #${it.substringAfterLast('/')}", it) }
+    }
+    if (detailsOpen) SelectionContainer {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val facts = listOfNotNull(run.trigger?.let { "Trigger" to it }, run.summary?.let { "Outcome" to it }) +
+                run.reasons.map { "Reason" to it } +
+                listOfNotNull(run.revision?.let { "Revision" to it }, run.changes.takeIf { it.isNotEmpty() }?.let { "Files" to it.joinToString("\n") })
+            facts.distinctBy { it.second }.forEach { (label, value) ->
+                Text(buildAnnotatedString {
+                    withStyle(SpanStyle(color = muted, fontWeight = FontWeight.Bold)) { append("$label  ") }
+                    withStyle(SpanStyle(fontFamily = if (label in listOf("Files", "Revision")) FontFamily.Monospace else null)) { append(value) }
+                }, color = text, fontSize = 10.sp, lineHeight = 13.sp)
+            }
+        }
+    }
 }
 
 @Composable
