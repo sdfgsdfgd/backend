@@ -40,6 +40,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -174,21 +176,25 @@ private fun CiRepoCard(repo: RepoHealthDto, generatedAtMs: Long, modifier: Modif
         else -> status.color()
     }
     val shape = RoundedCornerShape(8.dp)
-    Column(
-        modifier = modifier
-            .glassSurface(shape, accent, glowAlpha = 0.09f, borderAlpha = 0.32f)
-            .padding(15.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatusDot(status, ciRunning = working && repair == null)
-            Column(modifier = Modifier.weight(1f)) {
-                Text(repo.name, color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text(repo.ciRole(), color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val compact = repo.id == "server_py"
+    val typography = LocalTextStyle.current
+    ProvideTextStyle(if (compact) typography.copy(lineHeight = 21.sp) else typography) {
+        Column(
+            modifier = modifier
+                .glassSurface(shape, accent, glowAlpha = 0.09f, borderAlpha = 0.32f)
+                .padding(15.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 11.dp else 12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                StatusDot(status, ciRunning = working && repair == null)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(repo.name, color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(repo.ciRole(), color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                StatusPill(repair?.label ?: if (working) "CI running" else status.name, accent)
             }
-            StatusPill(repair?.label ?: if (working) "CI running" else status.name, accent)
+            if (repo.id == "server_py") ServerPyRows(repo, runs, generatedAtMs) else TestClassificationPanel(repo, runs, generatedAtMs)
         }
-        if (repo.id == "server_py") ServerPyRows(repo, runs, generatedAtMs) else TestClassificationPanel(repo, runs, generatedAtMs)
     }
 }
 
@@ -277,12 +283,12 @@ private fun CiDisclosure(title: String, value: String, detail: String, status: O
     var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
     val shape = RoundedCornerShape(7.dp)
     Column(Modifier.fillMaxWidth().border(1.dp, color.copy(alpha = 0.30f), shape)) {
-        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(9.dp),
+        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(horizontal = 9.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
             StatusDot(status, ciRunning = ciRunning)
             Column(Modifier.weight(1f)) {
-                Text(title, color = text, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                if (detail.isNotBlank()) Text(detail, color = muted, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(title, color = text, fontWeight = FontWeight.Bold, fontSize = 12.sp, lineHeight = 15.sp)
+                if (detail.isNotBlank()) Text(detail, color = muted, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 12.sp)
             Text(if (expanded) "▾" else "▸", color = muted, fontSize = 11.sp)
@@ -380,6 +386,7 @@ private fun TestClassificationTile(
     artifactState: TestArtifactState?,
     onToggle: () -> Unit,
 ) {
+    val compact = repo.id == "server_py"
     val color = if (run.status == OpsStatusDto.UNKNOWN) muted else run.status.color()
     val result = run.detail.testCountLabel()
         ?: repo.selfTest?.takeIf { repo.id == "server_py" && run.isLiveE2E() }?.let { "${it.casePassCount}/${it.caseCount}" }
@@ -398,16 +405,16 @@ private fun TestClassificationTile(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onToggle)
-                .padding(horizontal = 11.dp, vertical = 6.dp)
+                .padding(horizontal = 11.dp, vertical = if (compact) 4.dp else 6.dp)
                 .heightIn(min = 42.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusDot(run.status)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(run.classificationLabel(repo.id), color = text, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 2.dp)) {
+                Text(run.classificationLabel(repo.id), color = text, fontSize = 12.sp, lineHeight = if (compact) 15.sp else LocalTextStyle.current.lineHeight, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 run.classificationSubtitle(repo.id)?.let {
-                    Text(it, color = muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(it, color = muted, fontSize = 9.sp, lineHeight = if (compact) 12.sp else LocalTextStyle.current.lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
