@@ -213,14 +213,15 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
         ci.repairs.firstOrNull { it.id == completed.zenRunId }
             ?: ci.repairs.firstOrNull { completed.zenRunId == null && it.workflow != null && it.workflow == completed.workflowUrl }
     }
-    val repair = ci.activeRepair ?: associated
+    val repair = associated ?: ci.activeRepair?.takeIf { live != null && workflow != null && it.workflow == workflow }
+    val otherActive = ci.activeRepair?.takeUnless { it.id == repair?.id }
     val quotaNotice = receipt?.cases?.firstOrNull {
         it.status == OpsStatusDto.FAIL && it.name.startsWith("DeepSeek") && it.note.orEmpty().contains("usage limit reached", true)
     }?.note
     val quota = quotaNotice != null
     val last = receipt?.let { "${it.casePassCount}/${it.caseCount}" }
     val status = runs.map { it.status }.worstStatus()
-    val showRepair = ci.activeRepair != null || status == OpsStatusDto.FAIL || status == OpsStatusDto.WARN
+    val showRepair = ci.activeRepair != null || (live == null && status in setOf(OpsStatusDto.FAIL, OpsStatusDto.WARN))
     val ciLabel = if (live != null) "In Progress" else last ?: status.name
     val stage = when (live?.detail) {
         "waiting_for_revision" -> "Waiting for deployment"
@@ -259,27 +260,39 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
         }
     }
     if (showRepair) key(repo.id, "zen") {
-        val lastFailure = ci.repairs.firstOrNull { !it.active && !it.successful }
-        val lastRepair = if (status == OpsStatusDto.FAIL) lastFailure ?: ci.repairs.firstOrNull() else ci.repairs.firstOrNull()
-        val label = repair?.label ?: if (quota && live == null) "Skipped · DeepSeek quota" else "No repair triggered"
-        val subtitle = when {
-            repair != null -> listOfNotNull(repair.date, if (repair.workflow != workflow) "Earlier workflow" else null).joinToString(" · ")
-            lastRepair != null -> "${if (lastRepair == lastFailure) "Last failure" else "Last repair"} · ${lastRepair.label} · ${lastRepair.date}"
-            repo.serverPyCi == null -> "Repair history unavailable"
-            else -> "No recorded repairs"
+        val skipped = quota && live == null && receipt?.zenPresent == false
+        val label = when {
+            repair != null -> repair.label
+            skipped -> "Skipped · DeepSeek quota"
+            otherActive != null -> otherActive.label
+            receipt?.zenPresent == true -> "Repair status unavailable"
+            else -> "No repair triggered"
         }
+        val foreground = repair ?: otherActive?.takeUnless { skipped }
+        val subtitle = if (foreground != null && foreground == otherActive) {
+            foreground.workflow?.substringAfterLast('/')?.let { "Earlier CI #$it" } ?: "Earlier CI run"
+        } else ""
         val zenStatus = when {
-            repair == null -> OpsStatusDto.UNKNOWN
-            repair.active -> OpsStatusDto.WIP
-            repair.successful -> OpsStatusDto.OK
+            foreground == null -> OpsStatusDto.UNKNOWN
+            foreground.active -> OpsStatusDto.WIP
+            foreground.successful -> OpsStatusDto.OK
             else -> OpsStatusDto.FAIL
         }
         CiDisclosure("ZeN", label, subtitle, zenStatus) {
-            if (quotaNotice != null && live == null && receipt?.zenPresent == false) {
+            if (skipped && quotaNotice != null) {
                 Text(quotaNotice, color = muted, fontSize = 10.sp, lineHeight = 13.sp)
             }
             if (repair != null) key(repair.id) { ZenOutcome(repair) }
-            ZenHistory(ci.repairs.filter { it.id != repair?.id })
+            if (otherActive != null) key(otherActive.id) {
+                CiDisclosure("Earlier CI run", otherActive.label, otherActive.date, OpsStatusDto.WIP) { ZenOutcome(otherActive) }
+            }
+            val previous = ci.repairs.filter { !it.active && it.id != repair?.id }
+            if (previous.isNotEmpty()) {
+                Text("Previous repairs", color = muted, fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold)
+                ZenHistory(previous)
+            } else if (repo.serverPyCi == null) {
+                Text("Repair history unavailable", color = muted, fontSize = 10.sp, lineHeight = 13.sp)
+            }
         }
     }
 }
