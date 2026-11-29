@@ -205,8 +205,10 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
     val receipt = repo.selfTest
     val live = ci.running.firstOrNull { it.isLiveE2E() } ?: ci.running.firstOrNull()
     val workflow = live?.url?.takeIf { it.contains("/actions/runs/") } ?: receipt?.workflowUrl
-    val associated = ci.repairs.firstOrNull { it.workflow != null && it.workflow == workflow }
-        ?: ci.repairs.firstOrNull { live == null && it.id == receipt?.zenRunId }
+    val associated = receipt?.takeIf { live == null && it.zenPresent }?.let { completed ->
+        ci.repairs.firstOrNull { it.id == completed.zenRunId }
+            ?: ci.repairs.firstOrNull { completed.zenRunId == null && it.workflow != null && it.workflow == completed.workflowUrl }
+    }
     val repair = ci.activeRepair ?: associated
     val quota = receipt?.cases?.any {
         it.status == OpsStatusDto.FAIL && it.name.startsWith("DeepSeek") && it.note.orEmpty().contains("usage limit reached", true)
@@ -232,7 +234,9 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
     key(repo.id, "ci") {
         CiDisclosure("CI", ciLabel, description, if (live != null) ciOrange else status.color()) {
             ci.running.forEach { activity -> activity.url?.takeIf { it.contains("/actions/runs/") }?.let { EvidenceLink("Active workflow", it) } }
-            receipt?.rawError?.takeIf(String::isNotBlank)?.let { Text(it, color = text, fontSize = 11.sp) }
+            receipt?.rawError?.takeIf { error ->
+                error.isNotBlank() && receipt.cases.none { it.status == OpsStatusDto.FAIL && it.note == error }
+            }?.let { Text(it, color = text, fontSize = 11.sp) }
             if (receipt?.retried == true) Text("Retried during this run", color = muted, fontSize = 10.sp)
             TestClassificationPanel(repo, runs, now)
         }
@@ -441,8 +445,12 @@ private fun TestArtifactExpanded(run: TestRunSummaryDto, state: TestArtifactStat
                 val failures = artifact.cases.count { it.status == OpsStatusDto.FAIL }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (artifact.kind != TestArtifactKindDto.MODEL_SELECTORS) MiniMetric("cases", "${artifact.cases.count { it.status == OpsStatusDto.OK }}/${artifact.cases.size}", if (failures == 0) green else OpsStatusDto.FAIL.color())
-                    artifact.summary?.takeIf(String::isNotBlank)?.let {
-                        Text(it, modifier = Modifier.weight(1f), color = muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val metrics = selfTest?.takeIf { artifact.kind == TestArtifactKindDto.MODEL_SELECTORS }?.let { receipt ->
+                        val selectors = artifact.cases.filter { " / " in it.name }
+                        "Selectors ${selectors.count { it.status == OpsStatusDto.OK }}/${selectors.size}   ·   Total ${receipt.latencyMs.durationLabel()}   ·   Ask ${receipt.askLatencyMs.durationLabel()}   ·   Audit ${receipt.auditLatencyMs.durationLabel()}"
+                    }
+                    (metrics ?: artifact.summary)?.takeIf(String::isNotBlank)?.let {
+                        Text(it, modifier = Modifier.weight(1f), color = muted, fontSize = 10.sp, lineHeight = 14.sp)
                     } ?: Spacer(Modifier.weight(1f))
                     state.sourceUrl?.let { EvidenceLink("artifact", it) }
                     run.url?.takeIf { it != state.sourceUrl }?.let { EvidenceLink("source", it) }
@@ -454,7 +462,7 @@ private fun TestArtifactExpanded(run: TestRunSummaryDto, state: TestArtifactStat
                     }
                 }
                 if (artifact.kind == TestArtifactKindDto.MODEL_SELECTORS) {
-                    ModelSelectorEvidence(artifact, selfTest)
+                    ModelSelectorEvidence(artifact)
                 } else {
                     TestCaseGroups(artifact)
                 }
@@ -608,21 +616,14 @@ private fun TestCaseRow(case: TestCaseDto) {
 }
 
 @Composable
-private fun ModelSelectorEvidence(artifact: TestArtifactDto, selfTest: SelfTestSummaryDto?) {
+private fun ModelSelectorEvidence(artifact: TestArtifactDto) {
     val canaries = remember(artifact) { artifact.cases.filter { it.scope == "canary" } }
     val selectors = remember(artifact) { artifact.cases.filterNot { it.scope == "canary" } }
     val families = remember(selectors) { selectors.groupBy { it.name.substringBefore(" / ") } }
-    val fields = listOfNotNull(
-        selfTest?.let { FieldSpec("selectors", "${selectors.count { case -> case.status == OpsStatusDto.OK }}/${selectors.size}") },
-        selfTest?.let { FieldSpec("total", it.latencyMs.durationLabel()) },
-        selfTest?.let { FieldSpec("ask", it.askLatencyMs.durationLabel()) },
-        selfTest?.let { FieldSpec("audit", it.auditLatencyMs.durationLabel()) },
-    )
     Column(
         modifier = Modifier.fillMaxWidth().heightIn(max = 370.dp).nativeWheelRegion().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        if (fields.isNotEmpty()) Text(fields.joinToString("   ·   ") { "${it.name} ${it.value}" }, color = muted, fontSize = 10.sp, lineHeight = 14.sp)
         canaries.sortedBy { it.status.caseRank() }.forEach { case -> key(case.name) { SelectorFamilyCard("${case.name.substringBefore(' ')} response", listOf(case)) } }
         families.entries.sortedBy { selectorFamilyOrder(it.key) }.forEach { (family, cases) -> key(family) { SelectorFamilyCard(family, cases) } }
     }
