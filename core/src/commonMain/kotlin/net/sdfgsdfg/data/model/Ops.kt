@@ -371,6 +371,20 @@ data class OpsRunEventDto(
     val run: TestRunSummaryDto,
 )
 
+fun String.runLifecycleLabel() = when {
+    startsWith("deploy ") -> "deploy"
+    this == "live e2e selftest" -> "live selftest"
+    else -> this
+}
+
+val OpsRunEventDto.activityKey get() = "$repoId:${run.url?.takeIf { it.contains("/actions/runs/") } ?: run.label.runLifecycleLabel()}"
+
+fun TestRunSummaryDto.resolves(active: TestRunSummaryDto): Boolean {
+    val workflow = active.url?.takeIf { it.contains("/actions/runs/") }
+    return status != OpsStatusDto.WIP && label.runLifecycleLabel() == active.label.runLifecycleLabel() &&
+        (workflow == null || url == workflow) && (timestampMs ?: 0L) >= (active.timestampMs ?: 0L)
+}
+
 @Serializable
 data class RepoHealthDto(
     val id: String,
@@ -386,7 +400,50 @@ data class RepoHealthDto(
     @SerialName("self_test") val selfTest: SelfTestSummaryDto? = null,
     val issues: IssueSummaryDto = IssueSummaryDto(),
     val note: String? = null,
+    @SerialName("server_py_ci") val serverPyCi: ServerPyCiDto? = null,
 )
+
+@Serializable
+data class ServerPyCiDto(
+    val running: List<TestRunSummaryDto> = emptyList(),
+    val repairs: List<ZenRepairDto> = emptyList(),
+) {
+    val activeRepair get() = repairs.firstOrNull { it.active }
+}
+
+@Serializable
+data class ZenRepairDto(
+    val id: String,
+    val state: String,
+    val date: String,
+    val workflow: String? = null,
+    val revision: String? = null,
+    val trigger: String? = null,
+    val summary: String? = null,
+    val reasons: List<String> = emptyList(),
+    val changes: List<String> = emptyList(),
+    val attempt: Int? = null,
+    val exitCode: Int? = null,
+    val seconds: Double? = null,
+    val published: Boolean? = null,
+    val verified: Boolean? = null,
+) {
+    val active get() = state in setOf("queued", "in_progress", "verifying", "committing", "pushing")
+    val successful get() = state == "verified" || state == "verified_and_pushed"
+    val label get() = when {
+        successful -> "Verified"
+        state == "failed_codex" && exitCode == 124 -> "Timed out"
+        else -> when (state) {
+            "queued" -> "Queued"
+            "in_progress" -> "Repairing"
+            "verifying" -> "Verifying"
+            "committing" -> "Committing"
+            "pushing" -> "Publishing"
+            "gave_up_unresolved" -> "Blocked"
+            else -> state.replace('_', ' ').replaceFirstChar { it.uppercase() }
+        }
+    }
+}
 
 @Serializable
 enum class OpsStatusDto {
@@ -538,6 +595,8 @@ data class SelfTestSummaryDto(
     @SerialName("workflow_url") val workflowUrl: String? = null,
     val artifacts: List<OpsArtifactDto> = emptyList(),
     val cases: List<SelfTestCaseSummaryDto> = emptyList(),
+    @SerialName("ci_status") val ciStatus: OpsStatusDto? = null,
+    @SerialName("zen_run_id") val zenRunId: String? = null,
 )
 
 @Serializable

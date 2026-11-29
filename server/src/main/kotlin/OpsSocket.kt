@@ -1,5 +1,9 @@
 package net.sdfgsdfg
 
+import net.sdfgsdfg.data.model.activityKey
+import net.sdfgsdfg.data.model.resolves
+import net.sdfgsdfg.data.model.runLifecycleLabel
+import net.sdfgsdfg.data.model.ServerPyCiDto
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
@@ -80,6 +84,7 @@ internal class OpsSocketHub(
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    private val serverPyCi = ServerPyCi()
     private val activeRuns = ConcurrentHashMap<String, OpsRunEventDto>()
     private val workspaceJobs = ConcurrentHashMap<String, Job>()
     private val sessionStartLocks = ConcurrentHashMap<String, Mutex>()
@@ -89,6 +94,16 @@ internal class OpsSocketHub(
     private var workspaceHandler: OpsWorkspaceCommandHandler? = null
 
     init {
+        scope.launch(Dispatchers.IO) {
+            var previous: ServerPyCiDto? = null
+            while (isActive) {
+                runCatching { serverPyCi.snapshot() }.onSuccess { next ->
+                    if (previous != next) broadcastSummary()
+                    previous = next
+                }.onFailure { println("[ops] server_py CI snapshot: ${it.message}") }
+                delay(2_000)
+            }
+        }
         scope.launch {
             summaryBroadcastRequests
                 .debounce(opsSocketBroadcastDebounceMs)
@@ -149,28 +164,36 @@ internal class OpsSocketHub(
 
     fun broadcastRunStarted(repoId: String, run: TestRunSummaryDto) {
         val event = OpsRunEventDto(repoId, run)
-        activeRuns[event.activeKey()] = event
+        activeRuns[event.activityKey] = event
         broadcast(OpsSocketMessageDto("run_started", serverTimestamp = System.currentTimeMillis(), runEvent = event))
     }
 
     fun withActiveRuns(summary: OpsSummaryDto): OpsSummaryDto {
         val active = activeRuns.values.toList()
-        if (active.isEmpty()) return summary
-        val resolved = mutableSetOf<String>()
+        val ci = serverPyCi.snapshot()
+        val resolved = mutableListOf<OpsRunEventDto>()
         val repos = summary.repos.map { repo ->
             val finalRuns = repo.history + repo.runs + listOfNotNull(repo.latestRun)
             val pending = active.filter { event ->
                 if (event.repoId != repo.id) return@filter false
-                val complete = finalRuns.any { run -> run.resolves(event.run) }
-                if (complete) resolved += event.activeKey()
+                val workflow = event.run.url?.takeIf { event.repoId == "server_py" && it.contains("/actions/runs/") }
+                val complete = if (workflow != null) {
+                    ci.running.none { it.url == workflow } && (
+                        loadWorkflowSelfTestResult(workflow) != null || finalRuns.any { it.url == workflow && it.resolves(event.run) }
+                    )
+                } else finalRuns.any { run -> run.resolves(event.run) }
+                if (complete) resolved += event
                 !complete
             }
-            if (pending.isEmpty()) repo else repo.copy(
+            val visible = if (repo.id == "server_py") repo.copy(serverPyCi = ci.copy(
+                running = (ci.running + pending.map { it.run }).distinctBy { it.url ?: it.label },
+            )) else repo
+            if (pending.isEmpty()) visible else visible.copy(
                 status = (listOf(repo.status) + pending.map { it.run.status }).worstStatus(),
                 history = (pending.map { it.run } + repo.history).distinctBy { it.historyKey() },
             )
         }
-        resolved.forEach(activeRuns::remove)
+        resolved.forEach { activeRuns.remove(it.activityKey, it) }
         return summary.copy(repos = repos)
     }
 
@@ -353,17 +376,4 @@ private fun IssueSummaryDto.issuePatch(nowMs: Long) = copy(
     events = events.sortedByDescending { it.tsMs ?: 0L }.take(issuePatchEventLimit),
 )
 
-private fun OpsRunEventDto.activeKey() = "$repoId:${run.label.lifecycleLabel()}"
-
-private fun String.lifecycleLabel() = when {
-    startsWith("deploy ") -> "deploy"
-    this == "live e2e selftest" || this == "live selftest" -> "live selftest"
-    else -> this
-}
-
-private fun TestRunSummaryDto.resolves(active: TestRunSummaryDto) =
-    status != OpsStatusDto.WIP &&
-        (label == active.label || label.lifecycleLabel() == active.label.lifecycleLabel()) &&
-        (active.timestampMs == null || (timestampMs ?: 0L) >= active.timestampMs!!)
-
-private fun TestRunSummaryDto.historyKey() = "${label.lifecycleLabel()}:${timestampMs ?: url ?: detail ?: status.name}"
+private fun TestRunSummaryDto.historyKey() = "${label.runLifecycleLabel()}:${timestampMs ?: url ?: detail ?: status.name}"

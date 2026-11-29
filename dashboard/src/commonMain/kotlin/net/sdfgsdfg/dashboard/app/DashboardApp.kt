@@ -1,5 +1,8 @@
 package net.sdfgsdfg.dashboard
 
+import net.sdfgsdfg.data.model.activityKey
+import net.sdfgsdfg.data.model.resolves
+import net.sdfgsdfg.data.model.ServerPyCiDto
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusable
@@ -69,12 +72,6 @@ import kotlin.coroutines.resume
 private fun OpsSummaryDto.issueTraceShape() =
     "repos=${repos.joinToString { "${it.id}:${it.issues.active}/${it.issues.items.size}" }}"
 
-private fun String.runLifecycleLabel() = when {
-    startsWith("deploy ") -> "deploy"
-    this == "live e2e selftest" || this == "live selftest" -> "live selftest"
-    else -> this
-}
-
 class DashboardWindowKeyRouter {
     internal var app: (KeyEvent) -> Boolean = { false }
     // null falls back to dashboard shortcuts; false lets the native input handle the event.
@@ -133,15 +130,9 @@ fun DashboardApp(
             return
         }
         activeRunEvents = activeRunEvents.filterNot { event ->
-            val activeLabel = event.run.label.runLifecycleLabel()
-            summary.repos.firstOrNull { it.id == event.repoId }
-                ?.let { repo ->
-                    (repo.history + repo.runs + listOfNotNull(repo.latestRun)).any { run ->
-                        run.status != OpsStatusDto.WIP &&
-                            (run.label == event.run.label || run.label.runLifecycleLabel() == activeLabel) &&
-                            (event.run.timestampMs == null || (run.timestampMs ?: 0L) >= event.run.timestampMs!!)
-                    }
-                } == true
+            summary.repos.firstOrNull { it.id == event.repoId }?.let { repo ->
+                (repo.history + repo.runs + listOfNotNull(repo.latestRun)).any { it.resolves(event.run) }
+            } == true
         }
         lastAppliedSummary = summary
         loadState = OpsLoadState.Ready(summary)
@@ -201,8 +192,15 @@ fun DashboardApp(
             message.workspaceEvent?.let { workspaceEvent = it }
             message.sessionEvent?.let(sessionLedger::append)
             message.runEvent?.let { event ->
-                val key = "${event.repoId}:${event.run.label.runLifecycleLabel()}"
-                activeRunEvents = (activeRunEvents.filterNot { "${it.repoId}:${it.run.label.runLifecycleLabel()}" == key } + event).takeLast(20)
+                activeRunEvents = (activeRunEvents.filterNot { it.activityKey == event.activityKey } + event).takeLast(20)
+                if (event.repoId == "server_py") lastAppliedSummary?.let { current ->
+                    applySummary(current.copy(repos = current.repos.map { repo ->
+                        if (repo.id != event.repoId) repo else {
+                            val ci = repo.serverPyCi ?: ServerPyCiDto()
+                            repo.copy(serverPyCi = ci.copy(running = (listOf(event.run) + ci.running).distinctBy { it.url ?: it.label }))
+                        }
+                    }), "run-start")
+                }
             }
             val summary = message.summary
             val issuePatch = message.issuePatch

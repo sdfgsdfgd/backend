@@ -91,8 +91,8 @@ private val heartbeatJson = Json {
 private val selfTestResultFile = File(resolveLogDir(), "server-py-selftest.json")
 private val webhookRuntimeLockFile = File(resolveLogDir(), "webhook-runtime.lock")
 private val webhookRuntimeMutex = Mutex()
-private val zenAutofixStatusFile = File("/home/x/Desktop/py/server_py/artifacts/zen/autofix-status.json")
-private val browserSelfTestProgressFile = File(zenAutofixStatusFile.parentFile.parentFile, "selftest/server-py-selftest-progress.json")
+internal val zenAutofixStatusFile = File("/home/x/Desktop/py/server_py/artifacts/zen/autofix-status.json")
+internal val browserSelfTestProgressFile = File(zenAutofixStatusFile.parentFile.parentFile, "selftest/server-py-selftest-progress.json")
 private val selfTestWorkflowPattern = Regex("https://github\\.com/sdfgsdfgd/(server_py|backend)/actions/runs/([0-9]{1,20})")
 private const val LIVE_SELFTEST_BUDGET_MINUTES = 30L
 private val zenRunIdPattern = Regex("autofix-\\d{8}-\\d{6}")
@@ -534,7 +534,7 @@ internal fun recordSelfTestWorkflowStatus(
     phase = phase, deadlineAtMs = deadlineAtMs, rawError = error, timestampMs = System.currentTimeMillis(),
 ))
 
-private fun loadWorkflowSelfTestResult(workflowUrl: String): SelfTestResultDto? {
+internal fun loadWorkflowSelfTestResult(workflowUrl: String): SelfTestResultDto? {
     val saved = workflowSelfTestFile(workflowUrl)?.let { file ->
         runCatching { heartbeatJson.decodeFromString<SelfTestResultDto>(file.readText()) }.getOrNull()
     } ?: return loadLastSelfTestResult()?.takeIf { it.workflowUrl == workflowUrl }

@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -74,6 +75,8 @@ import net.sdfgsdfg.data.model.OpsRunEventDto
 import net.sdfgsdfg.data.model.OpsStatusDto
 import net.sdfgsdfg.data.model.OpsSummaryDto
 import net.sdfgsdfg.data.model.RepoHealthDto
+import net.sdfgsdfg.data.model.ServerPyCiDto
+import net.sdfgsdfg.data.model.ZenRepairDto
 import net.sdfgsdfg.data.model.SelfTestSummaryDto
 import net.sdfgsdfg.data.model.TestArtifactDto
 import net.sdfgsdfg.data.model.TestArtifactKindDto
@@ -162,30 +165,143 @@ private fun VerificationItems(summary: OpsSummaryDto, pageWidth: Dp) {
 private fun CiRepoCard(repo: RepoHealthDto, generatedAtMs: Long, modifier: Modifier = Modifier) {
     val runs = remember(repo) { repo.ciRuns() }
     val status = remember(repo) { repo.ciStatus() }
+    val ci = repo.serverPyCi
+    val repair = ci?.activeRepair
+    val working = ci?.running?.isNotEmpty() == true
+    val accent = when {
+        repair != null -> OpsStatusDto.WIP.color()
+        working -> ciOrange
+        else -> status.color()
+    }
     val shape = RoundedCornerShape(8.dp)
     Column(
         modifier = modifier
-            .glassSurface(shape, status.color(), glowAlpha = 0.09f, borderAlpha = 0.32f)
+            .glassSurface(shape, accent, glowAlpha = if (ci != null && !working && repair == null) 0f else 0.09f, borderAlpha = 0.32f)
             .padding(15.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatusDot(status)
+            if (working && repair == null) ActivityDot(accent) else StatusDot(if (repair != null) OpsStatusDto.WIP else status)
             Column(modifier = Modifier.weight(1f)) {
                 Text(repo.name, color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(repo.ciRole(), color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            StatusPill(status.name, status.color())
+            StatusPill(repair?.label ?: if (working) "CI running" else status.name, accent)
         }
-        TestClassificationPanel(repo, runs, generatedAtMs)
+        if (repo.id == "server_py") ServerPyRows(repo, runs, generatedAtMs) else TestClassificationPanel(repo, runs, generatedAtMs)
     }
+}
+
+private val ciOrange = Color(0xFFFFA052)
+
+@Composable
+private fun ActivityDot(color: Color) = Box(
+    Modifier.size(8.dp).background(color, RoundedCornerShape(50)),
+)
+
+@Composable
+private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now: Long) {
+    val ci = repo.serverPyCi ?: ServerPyCiDto()
+    val receipt = repo.selfTest
+    val live = ci.running.firstOrNull { it.isLiveE2E() } ?: ci.running.firstOrNull()
+    val workflow = live?.url?.takeIf { it.contains("/actions/runs/") } ?: receipt?.workflowUrl
+    val associated = ci.repairs.firstOrNull { it.workflow != null && it.workflow == workflow }
+        ?: ci.repairs.firstOrNull { live == null && it.id == receipt?.zenRunId }
+    val repair = ci.activeRepair ?: associated
+    val quota = receipt?.cases?.any {
+        it.status == OpsStatusDto.FAIL && it.name.startsWith("DeepSeek") && it.note.orEmpty().contains("usage limit reached", true)
+    } == true
+    val last = receipt?.let { "${it.casePassCount}/${it.caseCount}" }
+    val status = runs.map { it.status }.worstStatus()
+    val ciLabel = if (live != null) "In Progress" else last ?: status.name
+    val stage = when (live?.detail) {
+        "waiting_for_revision" -> "Waiting for deployment"
+        "waiting_for_browser" -> "Waiting for browser"
+        "chatgpt_query" -> "ChatGPT response"
+        "deepseek_query" -> "DeepSeek response"
+        "model_audit" -> "Picker audit"
+        "running" -> "Running browser checks"
+        else -> live?.detail
+    }
+    val description = if (live != null) listOfNotNull(stage, last?.let { "Last $it" }).joinToString(" · ")
+        else listOfNotNull(runs.firstOrNull { it.label == "unit tests" }?.detail?.testCountLabel()?.let { "Unit $it" },
+            when {
+                quota -> "DeepSeek quota"
+                else -> receipt?.cases?.firstOrNull { it.status == OpsStatusDto.FAIL }?.name
+            }).joinToString(" · ")
+    key(repo.id, "ci") {
+        CiDisclosure("CI", ciLabel, description, if (live != null) ciOrange else status.color()) {
+            ci.running.forEach { activity -> activity.url?.takeIf { it.contains("/actions/runs/") }?.let { EvidenceLink("Active workflow", it) } }
+            receipt?.rawError?.takeIf(String::isNotBlank)?.let { Text(it, color = text, fontSize = 11.sp) }
+            if (receipt?.retried == true) Text("Retried during this run", color = muted, fontSize = 10.sp)
+            TestClassificationPanel(repo, runs, now)
+        }
+    }
+    key(repo.id, "zen") {
+        val lastFailure = ci.repairs.firstOrNull { !it.active && !it.successful }
+        val lastRepair = if (status == OpsStatusDto.FAIL) lastFailure ?: ci.repairs.firstOrNull() else ci.repairs.firstOrNull()
+        val label = repair?.label ?: if (quota && live == null) "Quota · skipped" else "Idle"
+        val subtitle = when {
+            repair != null -> listOfNotNull(repair.date, if (repair.workflow != workflow) "Earlier workflow" else null).joinToString(" · ")
+            lastRepair != null -> "${if (lastRepair == lastFailure) "Last failure" else "Last repair"} · ${lastRepair.label} · ${lastRepair.date}"
+            else -> "No recorded repairs"
+        }
+        val color = when {
+            repair == null -> muted
+            repair.active -> OpsStatusDto.WIP.color()
+            repair.successful -> green
+            else -> OpsStatusDto.FAIL.color()
+        }
+        CiDisclosure("Zen repair", label, subtitle, color) {
+            if (repair != null) key(repair.id) { ZenOutcome(repair) }
+            ci.repairs.filter { it.id != repair?.id }.forEach { past ->
+                key(past.id) {
+                    CiDisclosure(past.date, past.label, "", if (past.successful) green else OpsStatusDto.FAIL.color()) { ZenOutcome(past) }
+                }
+            }
+            if (ci.repairs.isEmpty()) Text("No repair history available", color = muted, fontSize = 10.sp)
+        }
+    }
+}
+
+@Composable
+private fun CiDisclosure(title: String, value: String, detail: String, color: Color, initiallyExpanded: Boolean = false, content: @Composable () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    val shape = RoundedCornerShape(7.dp)
+    Column(Modifier.fillMaxWidth().border(1.dp, color.copy(alpha = 0.30f), shape)) {
+        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(9.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+            ActivityDot(color)
+            Column(Modifier.weight(1f)) {
+                Text(title, color = text, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                if (detail.isNotBlank()) Text(detail, color = muted, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            Text(if (expanded) "▾" else "▸", color = muted, fontSize = 11.sp)
+        }
+        if (expanded) Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)) { content() }
+    }
+}
+
+@Composable
+private fun ZenOutcome(run: ZenRepairDto) {
+    val metadata = listOfNotNull(run.attempt?.let { "Attempt $it" }, run.seconds?.let { (it * 1000).durationLabel() },
+        run.exitCode?.let { "Exit $it" }, run.published?.let { if (it) "Published" else "Unpublished" },
+        run.verified?.let { if (it) "Verification passed" else "Verification failed" })
+    if (metadata.isNotEmpty()) Text(metadata.joinToString(" · "), color = muted, fontSize = 10.sp)
+    listOfNotNull(run.trigger?.let { "Trigger · $it" }, run.summary?.let { "Outcome · $it" }).plus(run.reasons).filter(String::isNotBlank).distinct().forEach {
+        Text(it, color = text, fontSize = 11.sp, lineHeight = 15.sp)
+    }
+    if (run.changes.isNotEmpty()) Text("Changed files · " + run.changes.joinToString(", "), color = muted, fontSize = 10.sp)
+    run.workflow?.let { EvidenceLink("Originating CI run", it) }
 }
 
 @Composable
 private fun TestClassificationPanel(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, generatedAtMs: Long) {
     val status = remember(runs) { runs.map { it.status }.layerStatus() }
-    var expandedRuns by remember { mutableStateOf(emptySet<String>()) }
-    var artifacts by remember { mutableStateOf(emptyMap<String, TestArtifactState>()) }
+    var expandedRuns by remember { mutableStateOf(runs.filter { repo.id == "server_py" && it.isLiveE2E() && it.status == OpsStatusDto.FAIL }.map { it.classificationKey(repo.id) }.toSet()) }
+
     val shape = RoundedCornerShape(7.dp)
     Column(
         modifier = Modifier
@@ -196,7 +312,7 @@ private fun TestClassificationPanel(repo: RepoHealthDto, runs: List<TestRunSumma
             .padding(9.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (repo.id != "server_py") Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(repo.classificationTitle(), modifier = Modifier.weight(1f), color = text, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             repo.latestRun?.coveragePct?.let { MiniMetric("coverage", it.percentLabel(), cyan) }
             MiniMetric(repo.classificationCountLabel(), "${runs.count { it.status == OpsStatusDto.OK }}/${runs.size}", status.color())
@@ -207,35 +323,28 @@ private fun TestClassificationPanel(repo: RepoHealthDto, runs: List<TestRunSumma
             val expanded = runKey in expandedRuns
             val artifactUrl = run.artifactLocation(repo.id)
             val embedded = repo.embeddedArtifact(run)
-            val artifactState = artifacts[runKey]
-            LaunchedEffect(expanded, runKey, artifactUrl, embedded) {
-                if (!expanded) return@LaunchedEffect
-                if (embedded != null) {
-                    artifacts = artifacts + (runKey to TestArtifactState(sourceUrl = artifactUrl, artifact = embedded))
-                    return@LaunchedEffect
-                }
-                val fresh = artifactState?.let {
-                    it.sourceUrl == artifactUrl && (it.loading || it.artifact != null || it.error != null)
-                } == true
-                if (fresh) return@LaunchedEffect
-                if (artifactUrl == null) {
-                    artifacts = artifacts + (runKey to TestArtifactState(error = "no artifact published"))
-                    return@LaunchedEffect
-                }
-                artifacts = artifacts + (runKey to TestArtifactState(sourceUrl = artifactUrl, loading = true))
-                loadOpsText(
-                    path = artifactUrl,
-                    onLoaded = { body ->
-                        artifacts = artifacts + (runKey to runCatching {
-                            TestArtifactState(sourceUrl = artifactUrl, artifact = dashboardJson.decodeFromString<TestArtifactDto>(body))
-                        }.getOrElse { error ->
-                            TestArtifactState(sourceUrl = artifactUrl, error = error.message ?: "artifact decode failed")
-                        })
-                    },
-                    onFailed = { error -> artifacts = artifacts + (runKey to TestArtifactState(sourceUrl = artifactUrl, error = error)) },
-                )
-            }
             key(runKey) {
+                val artifactState by androidx.compose.runtime.produceState<TestArtifactState?>(
+                    null, expanded, artifactUrl, run.timestampMs, embedded,
+                ) {
+                    value = when {
+                        !expanded -> null
+                        embedded != null -> TestArtifactState(sourceUrl = artifactUrl, artifact = embedded)
+                        artifactUrl == null -> TestArtifactState(error = "no artifact published")
+                        else -> {
+                            value = TestArtifactState(sourceUrl = artifactUrl, loading = true)
+                            kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+                                loadOpsText(artifactUrl, onLoaded = { body ->
+                                    if (continuation.isActive) continuation.resumeWith(Result.success(runCatching {
+                                        TestArtifactState(sourceUrl = artifactUrl, artifact = dashboardJson.decodeFromString<TestArtifactDto>(body))
+                                    }.getOrElse { TestArtifactState(error = it.message ?: "artifact decode failed") }))
+                                }, onFailed = { error ->
+                                    if (continuation.isActive) continuation.resumeWith(Result.success(TestArtifactState(error = error)))
+                                })
+                            }
+                        }
+                    }
+                }
                 TestClassificationTile(
                     repo = repo,
                     run = run,
@@ -246,7 +355,7 @@ private fun TestClassificationPanel(repo: RepoHealthDto, runs: List<TestRunSumma
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (repo.id != "server_py") Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             repo.latestRun?.timestampMs?.let { MiniMetric("last", it.relativeFrom(generatedAtMs), muted) }
             repo.latestRun?.detail?.substringAfter("@", missingDelimiterValue = "")?.takeIf { it.isNotBlank() }?.let { MiniMetric("commit", it, muted) }
         }
@@ -331,7 +440,7 @@ private fun TestArtifactExpanded(run: TestRunSummaryDto, state: TestArtifactStat
             else -> {
                 val failures = artifact.cases.count { it.status == OpsStatusDto.FAIL }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    MiniMetric("cases", "${artifact.cases.count { it.status == OpsStatusDto.OK }}/${artifact.cases.size}", if (failures == 0) green else OpsStatusDto.FAIL.color())
+                    if (artifact.kind != TestArtifactKindDto.MODEL_SELECTORS) MiniMetric("cases", "${artifact.cases.count { it.status == OpsStatusDto.OK }}/${artifact.cases.size}", if (failures == 0) green else OpsStatusDto.FAIL.color())
                     artifact.summary?.takeIf(String::isNotBlank)?.let {
                         Text(it, modifier = Modifier.weight(1f), color = muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } ?: Spacer(Modifier.weight(1f))
@@ -513,29 +622,17 @@ private fun ModelSelectorEvidence(artifact: TestArtifactDto, selfTest: SelfTestS
         modifier = Modifier.fillMaxWidth().heightIn(max = 370.dp).nativeWheelRegion().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        if (fields.isNotEmpty()) FieldGrid(fields, compact = true)
-        canaries.forEach { case -> SelectorFamilyCard("${case.name.substringBefore(' ')} canary", listOf(case)) }
-        families.entries.sortedBy { selectorFamilyOrder(it.key) }.forEach { (family, cases) -> SelectorFamilyCard(family, cases) }
+        if (fields.isNotEmpty()) Text(fields.joinToString("   ·   ") { "${it.name} ${it.value}" }, color = muted, fontSize = 10.sp, lineHeight = 14.sp)
+        canaries.sortedBy { it.status.caseRank() }.forEach { case -> key(case.name) { SelectorFamilyCard("${case.name.substringBefore(' ')} response", listOf(case)) } }
+        families.entries.sortedBy { selectorFamilyOrder(it.key) }.forEach { (family, cases) -> key(family) { SelectorFamilyCard(family, cases) } }
     }
 }
 
 @Composable
 private fun SelectorFamilyCard(family: String, cases: List<TestCaseDto>) {
     val status = cases.map { it.status }.layerStatus()
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
-            .background(Color(0xFF0D141B).copy(alpha = 0.82f))
-            .border(BorderStroke(1.dp, status.color().copy(alpha = 0.22f)), RoundedCornerShape(6.dp))
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(status)
-            Text(family, modifier = Modifier.weight(1f), color = text, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            LayerMetric("${cases.count { it.status == OpsStatusDto.OK }}/${cases.size}", status.color())
-        }
+    val count = "${cases.count { it.status == OpsStatusDto.OK }}/${cases.size}"
+    CiDisclosure(family, count, "", status.color(), initiallyExpanded = status == OpsStatusDto.FAIL) {
         cases.forEach { case ->
             val effort = case.name.substringAfter(" / ", missingDelimiterValue = case.name)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1187,6 +1284,7 @@ private fun String?.testCountLabel(): String? {
 }
 
 private fun RepoHealthDto.ciStatus(): OpsStatusDto {
+    if (serverPyCi?.let { it.running.isNotEmpty() || it.activeRepair != null } == true) return OpsStatusDto.WIP
     val statuses = ciRuns().filterNot { it.label == "full suite" }.map { it.status }
         .ifEmpty { listOf(if (id == "server_py") selfTest?.status ?: OpsStatusDto.UNKNOWN else latestRun?.status ?: OpsStatusDto.UNKNOWN) }
     return statuses.worstStatus()
@@ -1194,7 +1292,9 @@ private fun RepoHealthDto.ciStatus(): OpsStatusDto {
 
 private fun RepoHealthDto.ciRuns(): List<TestRunSummaryDto> = when (id) {
     "backend" -> listOfNotNull(latestRun) + runs.filter { it.label in setOf("unit tests", "full suite") }
-    "server_py" -> runs.filter { it.label == "unit tests" || it.isLiveE2E() }
+    "server_py" -> runs.filter { it.label == "unit tests" || it.isLiveE2E() }.map {
+        if (it.isLiveE2E()) it.copy(status = selfTest?.ciStatus ?: it.status) else it
+    }
     "arcana" -> arcanaLayerRuns(fillMissing = true)
     else -> runs.ifEmpty { listOfNotNull(latestRun) }
 }.distinctBy { it.label to it.timestampMs }

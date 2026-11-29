@@ -1360,6 +1360,8 @@ internal fun SelfTestResultDto.toOpsSelfTestSummary(): SelfTestSummaryDto {
         workflowUrl = workflowUrl,
         artifacts = listOf(OpsArtifactDto(name = "server-py-selftest.json", url = serverPySelfTestArtifactUrl)),
         cases = caseSummaries,
+        ciStatus = copy(zenRunId = null, zen = null).status,
+        zenRunId = zenRunId,
     )
 }
 
