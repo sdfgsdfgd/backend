@@ -476,6 +476,8 @@ data class TestRunSummaryDto(
     @SerialName("artifact_url") val artifactUrl: String? = null,
     @SerialName("coverage_pct") val coveragePct: Double? = null,
     val provenance: EvidenceProvenanceDto? = null,
+    @SerialName("head_sha") val headSha: String? = null,
+    @SerialName("deadline_at_ms") val deadlineAtMs: Long? = null,
 )
 
 @Serializable

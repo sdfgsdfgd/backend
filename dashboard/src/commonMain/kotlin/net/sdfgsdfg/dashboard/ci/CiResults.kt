@@ -233,7 +233,15 @@ private fun ServerPyRows(repo: RepoHealthDto, runs: List<TestRunSummaryDto>, now
             }).joinToString(" · ")
     key(repo.id, "ci") {
         CiDisclosure("CI", ciLabel, description, if (live != null) ciOrange else status.color()) {
-            ci.running.forEach { activity -> activity.url?.takeIf { it.contains("/actions/runs/") }?.let { EvidenceLink("Active workflow", it) } }
+            ci.running.forEach { activity ->
+                val timing = listOfNotNull(
+                    activity.timestampMs?.let { "Stage started ${it.relativeFrom(now)} ago" },
+                    activity.deadlineAtMs?.let { "Budget ${(it - now).coerceAtLeast(0).toDouble().durationLabel()} left" },
+                    activity.headSha?.let { "Revision ${it.take(7)}" },
+                )
+                if (timing.isNotEmpty()) Text(timing.joinToString(" · "), color = muted, fontSize = 10.sp)
+                activity.url?.takeIf { it.contains("/actions/runs/") }?.let { EvidenceLink("Active workflow", it) }
+            }
             receipt?.rawError?.takeIf { error ->
                 error.isNotBlank() && receipt.cases.none { it.status == OpsStatusDto.FAIL && it.note == error }
             }?.let { Text(it, color = text, fontSize = 11.sp) }
@@ -298,6 +306,7 @@ private fun ZenOutcome(run: ZenRepairDto) {
         Text(it, color = text, fontSize = 11.sp, lineHeight = 15.sp)
     }
     if (run.changes.isNotEmpty()) Text("Changed files · " + run.changes.joinToString(", "), color = muted, fontSize = 10.sp)
+    run.revision?.let { Text("Revision ${it.take(7)}", color = muted, fontSize = 10.sp) }
     run.workflow?.let { EvidenceLink("Originating CI run", it) }
 }
 

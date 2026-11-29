@@ -71,7 +71,10 @@ internal class ServerPyCi {
             val saved = loadWorkflowSelfTestResult(url) ?: return@mapNotNull null
             val phase = saved.phase ?: return@mapNotNull null
             if (saved.deadlineAtMs?.let { now > it + 180_000 } == true) return@mapNotNull null
-            TestRunSummaryDto("live selftest", OpsStatusDto.WIP, saved.timestampMs, detail = phase, url = url)
+            TestRunSummaryDto(
+                "live selftest", OpsStatusDto.WIP, saved.timestampMs, detail = phase, url = url,
+                headSha = saved.headSha, deadlineAtMs = saved.deadlineAtMs,
+            )
         }.sortedByDescending { it.timestampMs }
         return ServerPyCiDto(running, repairs)
     }
