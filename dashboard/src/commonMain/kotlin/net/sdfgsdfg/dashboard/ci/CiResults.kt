@@ -514,7 +514,7 @@ private fun ModelSelectorEvidence(artifact: TestArtifactDto, selfTest: SelfTestS
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         if (fields.isNotEmpty()) FieldGrid(fields, compact = true)
-        canaries.forEach { case -> SelectorFamilyCard("DeepSeek canary", listOf(case)) }
+        canaries.forEach { case -> SelectorFamilyCard("${case.name.substringBefore(' ')} canary", listOf(case)) }
         families.entries.sortedBy { selectorFamilyOrder(it.key) }.forEach { (family, cases) -> SelectorFamilyCard(family, cases) }
     }
 }
@@ -677,7 +677,7 @@ private fun RepoHealthDto.embeddedArtifact(run: TestRunSummaryDto): TestArtifact
                 TestCaseDto(
                     name = case.name,
                     status = case.status,
-                    scope = if (case.name.startsWith("DeepSeek")) "canary" else "model selectors",
+                    scope = if (case.name == "ChatGPT response" || case.name.startsWith("DeepSeek")) "canary" else "model selectors",
                     durationMs = case.latencyMs,
                     detail = case.note,
                 )

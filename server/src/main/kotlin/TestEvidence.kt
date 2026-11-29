@@ -116,7 +116,7 @@ internal fun SelfTestResultDto.toTestArtifact() = TestArtifactDto(
         TestCaseDto(
             name = case.name,
             status = if (case.ok) OpsStatusDto.OK else OpsStatusDto.FAIL,
-            scope = if (case.name.startsWith("DeepSeek")) "canary" else "model selectors",
+            scope = if (case.name == "ChatGPT response" || case.name.startsWith("DeepSeek")) "canary" else "model selectors",
             durationMs = case.latencyMs,
             detail = case.note,
         )
