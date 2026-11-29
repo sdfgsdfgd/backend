@@ -31,6 +31,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -60,6 +61,9 @@ import rpc.BotOuterClass.PacingRequest
 import rpc.BotOuterClass.SelfTestRequest
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -88,6 +92,9 @@ private val selfTestResultFile = File(resolveLogDir(), "server-py-selftest.json"
 private val webhookRuntimeLockFile = File(resolveLogDir(), "webhook-runtime.lock")
 private val webhookRuntimeMutex = Mutex()
 private val zenAutofixStatusFile = File("/home/x/Desktop/py/server_py/artifacts/zen/autofix-status.json")
+private val browserSelfTestProgressFile = File(zenAutofixStatusFile.parentFile.parentFile, "selftest/server-py-selftest-progress.json")
+private val selfTestWorkflowPattern = Regex("https://github\\.com/sdfgsdfgd/(server_py|backend)/actions/runs/([0-9]{1,20})")
+private const val LIVE_SELFTEST_BUDGET_MINUTES = 30L
 private val zenRunIdPattern = Regex("autofix-\\d{8}-\\d{6}")
 private const val ASK_JOB_RESULT_TTL_MS = 24L * 60 * 60 * 1000
 private const val ASK_JOB_RUNNING_TTL_MS = 2L * 60 * 60 * 1000
@@ -394,58 +401,77 @@ internal fun Route.grpc(serverPyBridge: ServerPyBridge, opsSocketHub: OpsSocketH
             .setZenRunId(body?.zenRunId.orEmpty())
             .build()
 
+        val maxReadyDeadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(40)
+        val readyDeadline = minOf(body?.readyDeadlineAtMs ?: maxReadyDeadline, maxReadyDeadline)
         application.log.info("[gRPC] [selftest] waiting for webhook runtime lock path='${webhookRuntimeLockFile.absolutePath}'")
-        withWebhookRuntimeLock(onAcquired = { waitedMs ->
-            application.log.info("[gRPC] [selftest] webhook runtime lock acquired waited_ms=$waitedMs")
-        }) {
-            val result = runCatching { serverPyBridge.botStub.withWaitForReady().selfTest(req) }
-            val dto = result.fold(
-                onSuccess = {
-                    SelfTestResultDto(
-                        ok = it.ok,
-                        textExcerpt = it.textExcerpt,
-                        rawError = it.rawError.takeIf(String::isNotBlank),
-                        latencyMs = it.latencyMs,
-                        askLatencyMs = it.askLatencyMs,
-                        auditLatencyMs = it.auditLatencyMs,
-                        satisfiedExpectation = it.satisfiedExpectation,
-                        retried = it.retried,
-                        modelAudit = if (it.hasModelAudit()) it.modelAudit.let { audit ->
-                            ModelAuditResultDto(audit.status, audit.unknownList, audit.discoveryErrorsList)
-                        } else null,
-                        zenRunId = it.zenRunId.takeIf(String::isNotBlank),
-                        cases = it.casesList.map { case ->
-                            SelfTestCaseDto(
-                                name = case.name,
-                                ok = case.ok,
-                                latencyMs = case.latencyMs,
-                                note = case.note.takeIf(String::isNotBlank)
-                            )
-                        },
-                        workflowUrl = workflowUrl,
-                        headSha = headSha,
-                        timestampMs = System.currentTimeMillis()
-                    )
-                },
-                onFailure = { err ->
-                    application.log.error("[gRPC] [selftest] failed", err)
-                    SelfTestResultDto(
-                        ok = false,
-                        textExcerpt = "",
-                        rawError = err.message ?: err::class.simpleName,
-                        latencyMs = 0.0,
-                        satisfiedExpectation = false,
-                        retried = false,
-                        workflowUrl = workflowUrl,
-                        headSha = headSha,
-                        timestampMs = System.currentTimeMillis()
-                    )
+        try {
+            withWebhookRuntimeLock(waitUntilMs = readyDeadline, onAcquired = { waitedMs ->
+                application.log.info("[gRPC] [selftest] webhook runtime lock acquired waited_ms=$waitedMs")
+            }) {
+                recordSelfTestWorkflowStatus(
+                    workflowUrl, headSha, phase = "running",
+                    deadlineAtMs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(LIVE_SELFTEST_BUDGET_MINUTES),
+                )
+                val result = runCatching {
+                    serverPyBridge.botStub.withWaitForReady()
+                        .withDeadlineAfter(LIVE_SELFTEST_BUDGET_MINUTES + 3, TimeUnit.MINUTES)
+                        .selfTest(req)
                 }
-            )
+                val dto = result.fold(
+                    onSuccess = {
+                        SelfTestResultDto(
+                            ok = it.ok,
+                            textExcerpt = it.textExcerpt,
+                            rawError = it.rawError.takeIf(String::isNotBlank),
+                            latencyMs = it.latencyMs,
+                            askLatencyMs = it.askLatencyMs,
+                            auditLatencyMs = it.auditLatencyMs,
+                            satisfiedExpectation = it.satisfiedExpectation,
+                            retried = it.retried,
+                            modelAudit = if (it.hasModelAudit()) it.modelAudit.let { audit ->
+                                ModelAuditResultDto(audit.status, audit.unknownList, audit.discoveryErrorsList)
+                            } else null,
+                            zenRunId = it.zenRunId.takeIf(String::isNotBlank),
+                            cases = it.casesList.map { case ->
+                                SelfTestCaseDto(
+                                    name = case.name,
+                                    ok = case.ok,
+                                    latencyMs = case.latencyMs,
+                                    note = case.note.takeIf(String::isNotBlank)
+                                )
+                            },
+                            workflowUrl = workflowUrl,
+                            headSha = headSha,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    },
+                    onFailure = { err ->
+                        application.log.error("[gRPC] [selftest] failed", err)
+                        SelfTestResultDto(
+                            ok = false,
+                            textExcerpt = "",
+                            rawError = err.message ?: err::class.simpleName,
+                            latencyMs = 0.0,
+                            satisfiedExpectation = false,
+                            retried = false,
+                            workflowUrl = workflowUrl,
+                            headSha = headSha,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    }
+                )
 
-            val enriched = dto.withZenStatus()
-            persistSelfTestResult(enriched, opsSocketHub)
-            call.respond(enriched)
+                val enriched = dto.withZenStatus()
+                persistSelfTestResult(enriched, opsSocketHub)
+                call.respond(enriched)
+            }
+        } catch (expired: SelfTestReadyTimeout) {
+            val error = expired.message ?: "server_py selftest readiness deadline expired"
+            recordSelfTestWorkflowStatus(workflowUrl, headSha, error = error)
+            call.respond(SelfTestResultDto(
+                ok = false, textExcerpt = "", rawError = error, workflowUrl = workflowUrl, headSha = headSha,
+                zenRunId = body?.zenRunId, timestampMs = System.currentTimeMillis(),
+            ))
         }
     }
 
@@ -455,7 +481,9 @@ internal fun Route.grpc(serverPyBridge: ServerPyBridge, opsSocketHub: OpsSocketH
             call.respond(HttpStatusCode.BadRequest, "Invalid Zen run id")
             return@get
         }
-        val saved = loadLastSelfTestResult(id)
+        val workflowUrl = call.request.queryParameters["workflow_url"]
+        val saved = if (id != null || workflowUrl == null) loadLastSelfTestResult(id)
+        else loadWorkflowSelfTestResult(workflowUrl)
         if (saved == null) {
             call.respond(HttpStatusCode.NoContent, "No self-test run recorded")
         } else {
@@ -467,11 +495,57 @@ internal fun Route.grpc(serverPyBridge: ServerPyBridge, opsSocketHub: OpsSocketH
 private fun persistSelfTestResult(result: SelfTestResultDto, opsSocketHub: OpsSocketHub) {
     runCatching {
         selfTestResultFile.writeText(heartbeatJson.encodeToString(result))
+        writeWorkflowSelfTestResult(result)
         appendRunHistory(serverPySelfTestHistoryFile, result.toOpsSelfTestSummary().toRunSummary())
         opsSocketHub.broadcastSummary()
     }.onFailure {
         println("[gRPC] [selftest] failed to persist result: ${it.message}")
     }
+}
+
+private fun workflowSelfTestFile(url: String?): File? {
+    val match = url?.let(selfTestWorkflowPattern::matchEntire) ?: return null
+    val (repo, run) = match.destructured
+    return File(selfTestResultFile.parentFile, "selftest-runs/$repo-$run.json")
+}
+
+private fun writeWorkflowSelfTestResult(result: SelfTestResultDto) {
+    val target = workflowSelfTestFile(result.workflowUrl) ?: return
+    runCatching {
+        val parent = Files.createDirectories(target.parentFile.toPath())
+        val staged = Files.createTempFile(parent, "selftest-", ".tmp")
+        try {
+            Files.writeString(staged, heartbeatJson.encodeToString(result))
+            Files.move(staged, target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(staged)
+        }
+        if (result.phase == "waiting_for_revision" || result.phase == "waiting_for_browser") {
+            val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2)
+            target.parentFile.listFiles()?.filter { it.extension == "json" && it.lastModified() < cutoff }?.forEach { it.delete() }
+        }
+    }.onFailure { println("[gRPC] could not record workflow self-test status: ${it.message}") }
+}
+
+internal fun recordSelfTestWorkflowStatus(
+    workflowUrl: String?, headSha: String?, phase: String? = null, deadlineAtMs: Long? = null, error: String? = null,
+) = writeWorkflowSelfTestResult(SelfTestResultDto(
+    ok = false, textExcerpt = "", workflowUrl = workflowUrl, headSha = headSha,
+    phase = phase, deadlineAtMs = deadlineAtMs, rawError = error, timestampMs = System.currentTimeMillis(),
+))
+
+private fun loadWorkflowSelfTestResult(workflowUrl: String): SelfTestResultDto? {
+    val saved = workflowSelfTestFile(workflowUrl)?.let { file ->
+        runCatching { heartbeatJson.decodeFromString<SelfTestResultDto>(file.readText()) }.getOrNull()
+    } ?: return loadLastSelfTestResult()?.takeIf { it.workflowUrl == workflowUrl }
+    if (saved.phase != "running") return saved
+    val progress = runCatching {
+        heartbeatJson.decodeFromString<SelfTestResultDto>(browserSelfTestProgressFile.readText())
+    }.getOrNull()?.takeIf {
+        it.workflowUrl == workflowUrl && it.phase != null && it.timestampMs >= saved.timestampMs
+                && (saved.headSha == null || saved.headSha == it.headSha)
+    }
+    return progress ?: saved
 }
 
 private fun loadLastSelfTestResult(zenRunId: String? = null): SelfTestResultDto? {
@@ -484,25 +558,51 @@ private fun loadLastSelfTestResult(zenRunId: String? = null): SelfTestResultDto?
             zenRunId = zenRunId, timestampMs = System.currentTimeMillis())
 }
 
-internal suspend fun <T> withWebhookRuntimeLock(onAcquired: (Long) -> Unit, block: suspend () -> T): T =
-    webhookRuntimeMutex.withLock {
-        val started = System.nanoTime()
+private class SelfTestReadyTimeout : RuntimeException("server_py selftest timed out waiting for the runtime lock")
+
+internal suspend fun <T> withWebhookRuntimeLock(
+    onAcquired: (Long) -> Unit,
+    waitUntilMs: Long? = null,
+    block: suspend () -> T,
+): T {
+    val started = System.nanoTime()
+    if (waitUntilMs == null) webhookRuntimeMutex.lock()
+    else {
+        while (!webhookRuntimeMutex.tryLock()) {
+            if (System.currentTimeMillis() >= waitUntilMs) throw SelfTestReadyTimeout()
+            delay(200)
+        }
+    }
+    try {
         val file = withContext(Dispatchers.IO) {
             webhookRuntimeLockFile.parentFile?.mkdirs()
             RandomAccessFile(webhookRuntimeLockFile, "rw")
         }
         try {
-            val lock = withContext(Dispatchers.IO) { file.channel.lock() }
+            val lock = withContext(Dispatchers.IO) {
+                if (waitUntilMs == null) file.channel.lock()
+                else {
+                    var candidate: java.nio.channels.FileLock? = null
+                    while (candidate == null && System.currentTimeMillis() < waitUntilMs) {
+                        candidate = file.channel.tryLock()
+                        if (candidate == null) delay(200)
+                    }
+                    candidate ?: throw SelfTestReadyTimeout()
+                }
+            }
             try {
                 onAcquired((System.nanoTime() - started) / 1_000_000)
-                block()
+                return block()
             } finally {
                 withContext(Dispatchers.IO) { lock.release() }
             }
         } finally {
             withContext(Dispatchers.IO) { file.close() }
         }
+    } finally {
+        webhookRuntimeMutex.unlock()
     }
+}
 
 internal fun SelfTestResultDto.withZenStatus(): SelfTestResultDto {
     val id = zenRunId?.takeIf(zenRunIdPattern::matches) ?: return copy(zen = null)

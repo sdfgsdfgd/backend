@@ -15,6 +15,7 @@ data class SelfTestRequestDto(
     @SerialName("workflow_url") val workflowUrl: String? = null,
     @SerialName("head_sha") val headSha: String? = null,
     @SerialName("zen_run_id") val zenRunId: String? = null,
+    @SerialName("ready_deadline_at_ms") val readyDeadlineAtMs: Long? = null,
 )
 
 @Serializable
@@ -34,11 +35,14 @@ data class SelfTestResultDto(
     @SerialName("timestamp_ms") val timestampMs: Long = 0L,
     @SerialName("model_audit") val modelAudit: ModelAuditResultDto? = null,
     @SerialName("zen_run_id") val zenRunId: String? = null,
+    val phase: String? = null,
+    @SerialName("deadline_at_ms") val deadlineAtMs: Long? = null,
 ) {
     val status: OpsStatusDto get() {
         val zenState = zen?.takeIf { !zenRunId.isNullOrBlank() && it["run_id"]?.jsonPrimitive?.contentOrNull == zenRunId }
             ?.get("state")?.jsonPrimitive?.contentOrNull
         return when {
+            phase != null -> OpsStatusDto.WIP
             zenState in setOf("queued", "in_progress", "verifying", "committing", "pushing") -> OpsStatusDto.WIP
             !ok || !satisfiedExpectation || modelAudit?.status == "ERROR" -> OpsStatusDto.FAIL
             !zenRunId.isNullOrBlank() && zenState !in setOf("verified", "verified_and_pushed") -> if (zenState == null) OpsStatusDto.UNKNOWN else OpsStatusDto.FAIL

@@ -7,6 +7,7 @@ import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.post
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -25,6 +26,7 @@ import java.io.File
 private val webhookDeployMutex = Mutex()
 private val webhookSelfTestMutex = Mutex()
 private val webhookArcanaSmokeMutex = Mutex()
+private const val LIVE_SELFTEST_REVISION_WAIT_SECONDS = 2400
 
 internal fun Route.githubWebhookRoute(opsSocketHub: OpsSocketHub) {
     post("/webhook/github") { call.processGitHubWebhook(targetOverride = null, opsSocketHub) }
@@ -169,8 +171,10 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
             )
             return
         }
+        val readyDeadlineAtMs = System.currentTimeMillis() + LIVE_SELFTEST_REVISION_WAIT_SECONDS * 1000L
         val payloadBody = buildString {
             append("""{"new_chat": ${newChatFlag ?: false}""")
+            append(""", "ready_deadline_at_ms": $readyDeadlineAtMs""")
             workflowUrl?.let { append(""", "workflow_url": "${it.escapeJson()}"""") }
             headSha?.let { append(""", "head_sha": "$it"""") }
             append("}")
@@ -179,6 +183,11 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
         val selfTestCmd =
             """$SERVER_PY_READY_CMD && curl -fsS -H 'Content-Type: application/json' -H 'X-GitHub-Event: manual-selftest' -d $quotedPayloadBody http://127.0.0.1/api/selftest/run"""
 
+        recordSelfTestWorkflowStatus(
+            workflowUrl, headSha,
+            phase = if (headSha != null) "waiting_for_revision" else "waiting_for_browser",
+            deadlineAtMs = readyDeadlineAtMs,
+        )
         broadcastRunStarted(
             opsSocketHub,
             repoId = "server_py",
@@ -191,14 +200,21 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
         suspend fun run(command: String) = runWebhookCommand(matchedSlug, command, deploymentLog, stdoutLines, stderrLines)
 
         var rawError = "selftest webhook command failed"
-        val exit = headSha?.let { sha ->
-            val waitExit = run(serverPyHeadCmd(sha, wait = true))
-            if (waitExit != 0) {
-                rawError = "server_py checkout did not reach requested head"
-                waitExit
-            } else webhookDeployMutex.withLock {
-                webhookSelfTestMutex.withLock {
-                    val checkExit = run(serverPyHeadCmd(sha, wait = false))
+        suspend fun runWhenReady(): Int {
+            while (!webhookDeployMutex.tryLock()) {
+                if (System.currentTimeMillis() >= readyDeadlineAtMs) {
+                    rawError = "server_py selftest timed out waiting for the deployment lock"
+                    return 124
+                }
+                delay(200)
+            }
+            try {
+                if (System.currentTimeMillis() >= readyDeadlineAtMs) {
+                    rawError = "server_py selftest readiness deadline expired"
+                    return 124
+                }
+                return webhookSelfTestMutex.withLock {
+                    val checkExit = if (headSha == null) 0 else run(serverPyHeadCmd(headSha, wait = false))
                     if (checkExit != 0) {
                         rawError = "server_py checkout changed before selftest"
                         checkExit
@@ -206,9 +222,22 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
                         run(selfTestCmd)
                     }
                 }
+            } finally {
+                webhookDeployMutex.unlock()
             }
-        } ?: webhookDeployMutex.withLock {
-            webhookSelfTestMutex.withLock { run(selfTestCmd) }
+        }
+        val exit = if (headSha == null) runWhenReady() else {
+            val sha = headSha
+            val waitExit = run(serverPyHeadCmd(sha, wait = true))
+            if (waitExit != 0) {
+                rawError = "server_py checkout did not reach requested head"
+                waitExit
+            } else {
+                recordSelfTestWorkflowStatus(
+                    workflowUrl, headSha, phase = "waiting_for_browser", deadlineAtMs = readyDeadlineAtMs,
+                )
+                runWhenReady()
+            }
         }
 
         val stdoutBody = stdoutLines.joinToString("\n").trim()
@@ -222,6 +251,7 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
                 )
             } else {
                 val preview = stdoutBody.ifBlank { "(empty)" }.escapeJson()
+                recordSelfTestWorkflowStatus(workflowUrl, headSha, error = "non-json selftest webhook response")
                 respondText(
                     text = """{"ok":false,"raw_error":"non-json selftest webhook response","preview":"$preview"}""",
                     contentType = ContentType.Application.Json,
@@ -234,6 +264,7 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
         val stderrBody = stderrLines.joinToString("\n").ifBlank { "(empty)" }.escapeJson()
         val stdoutPreview = stdoutBody.ifBlank { "(empty)" }.escapeJson()
         val headShaField = headSha?.let { ",\"head_sha\":\"$it\"" } ?: ""
+        recordSelfTestWorkflowStatus(workflowUrl, headSha, error = rawError)
         respondText(
             text = """{"ok":false,"raw_error":"$rawError","exit_code":$exit$headShaField,"stderr":"$stderrBody","stdout":"$stdoutPreview"}""",
             contentType = ContentType.Application.Json,
@@ -434,6 +465,6 @@ private fun List<String>.coveragePct(): Double? = asReversed()
 
 private fun serverPyHeadCmd(headSha: String, wait: Boolean): String =
     if (wait)
-        """timeout 2400 bash -c 'cd $SERVER_PY_REPO_DIR && until [ "${'$'}(git rev-parse HEAD 2>/dev/null)" = "$headSha" ]; do echo "waiting for server_py HEAD $headSha (current=${'$'}(git rev-parse HEAD 2>/dev/null || echo unknown))" >&2; sleep 3; done; echo "server_py HEAD ready: $headSha" >&2'"""
+        """timeout $LIVE_SELFTEST_REVISION_WAIT_SECONDS bash -c 'cd $SERVER_PY_REPO_DIR && until [ "${'$'}(git rev-parse HEAD 2>/dev/null)" = "$headSha" ]; do echo "waiting for server_py HEAD $headSha (current=${'$'}(git rev-parse HEAD 2>/dev/null || echo unknown))" >&2; sleep 3; done; echo "server_py HEAD ready: $headSha" >&2'"""
     else
         """cd $SERVER_PY_REPO_DIR && current=${'$'}(git rev-parse HEAD) && [ "${'$'}current" = "$headSha" ] || { echo "server_py HEAD mismatch: expected $headSha current=${'$'}current" >&2; exit 1; }"""

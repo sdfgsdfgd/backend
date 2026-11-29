@@ -14,6 +14,8 @@ RESULT_PATH = Path("server-py-selftest.json")
 RECENT_WINDOW_MS = 60_000
 POLL_INTERVAL = 5
 POLL_TIMEOUT = 2_100
+LIVE_POLL_MAX = 75 * 60
+LIVE_CLEANUP_GRACE = 3 * 60
 ZEN_POLL_TIMEOUT = 7_200  # bounded total poll budget for a matching active repair
 HTTP_TIMEOUT = 20
 ZEN_IN_PROGRESS = {"queued", "in_progress", "verifying", "committing", "pushing"}
@@ -78,7 +80,9 @@ def poll_selftest(started_ms: int, zen_run_id: str = "", last_payload: dict | No
     deadline = started + (ZEN_POLL_TIMEOUT if zen_state(last_payload or {}) in ZEN_IN_PROGRESS else POLL_TIMEOUT)
     last_poll_error = ""
     while time.monotonic() < deadline:
-        url = STATUS_URL + "?" + urllib.parse.urlencode({"zen_run_id": zen_run_id}) if zen_run_id else STATUS_URL
+        workflow = workflow_url()
+        key = {"zen_run_id": zen_run_id} if zen_run_id else {"workflow_url": workflow} if workflow else {}
+        url = STATUS_URL + "?" + urllib.parse.urlencode(key) if key else STATUS_URL
         req = urllib.request.Request(url, headers=BASE_HEADERS)
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
@@ -97,6 +101,9 @@ def poll_selftest(started_ms: int, zen_run_id: str = "", last_payload: dict | No
                 zen_run_id = zen_run_id or last_payload.get("zen_run_id") or ""
                 if zen_state(last_payload) in ZEN_IN_PROGRESS:
                     deadline = started + ZEN_POLL_TIMEOUT
+                elif last_payload.get("phase") and (deadline_ms := last_payload.get("deadline_at_ms")):
+                    remaining = max(0, (deadline_ms - time.time() * 1000) / 1000)
+                    deadline = max(deadline, min(started + LIVE_POLL_MAX, time.monotonic() + remaining + LIVE_CLEANUP_GRACE))
                 write_result(last_payload)
         except Exception as error:
             last_poll_error = str(error)
@@ -134,6 +141,8 @@ def zen_state(payload: dict) -> str:
 
 
 def is_terminal(payload: dict, started_ms: int) -> bool:
+    if payload.get("phase"):
+        return False
     stamp = int(payload.get("timestamp_ms") or 0)
     if stamp < started_ms - RECENT_WINDOW_MS:
         return False
