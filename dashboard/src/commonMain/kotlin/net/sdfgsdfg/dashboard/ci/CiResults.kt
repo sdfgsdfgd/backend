@@ -21,6 +21,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -56,6 +57,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -302,7 +305,11 @@ private fun CiDisclosure(title: String, value: String, detail: String, status: O
                 if (detail.isNotBlank()) Text(detail, color = muted, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            Text(if (expanded) "▾" else "▸", color = muted, fontSize = 11.sp)
+            Canvas(Modifier.size(8.dp).rotate(if (expanded) 90f else 0f)) {
+                val middle = Offset(size.width * 0.7f, center.y)
+                drawLine(muted, Offset(size.width * 0.3f, size.height * 0.12f), middle, 1.dp.toPx())
+                drawLine(muted, middle, Offset(size.width * 0.3f, size.height * 0.88f), 1.dp.toPx())
+            }
         }
         if (expanded) Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)) { content() }
@@ -333,8 +340,9 @@ private fun ZenOutcome(run: ZenRepairDto) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         val files = run.changes.size
-        val detailLabel = if (files == 0) "Details" else "Details · $files " + if (files == 1) "file" else "files"
-        Text(detailLabel + if (detailsOpen) " ▾" else " ▸",
+        val action = if (detailsOpen) "Hide details" else "Details"
+        val detailLabel = if (files == 0) action else "$action · $files " + if (files == 1) "file" else "files"
+        Text(detailLabel,
             Modifier.weight(1f).clickable { detailsOpen = !detailsOpen }.padding(vertical = 3.dp),
             color = cyan, fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold)
         run.workflow?.let { EvidenceLink("CI #${it.substringAfterLast('/')}", it) }
