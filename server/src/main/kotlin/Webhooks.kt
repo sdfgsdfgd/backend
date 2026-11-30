@@ -288,7 +288,12 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
             return
         }
 
-        val command = profile.commands.single()
+        val requestId = runCatching { json.parseToJsonElement(payload).jsonObject["request_id"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+        if (requestId != null && !arcanaRequestId.matches(requestId)) {
+            respondText("Invalid Arcana request", status = HttpStatusCode.BadRequest)
+            return
+        }
+        val command = profile.commands.single() + (requestId?.let { " $it" } ?: "")
         broadcastRunStarted(opsSocketHub, "arcana", ARCANA_PYRAMID_RUN_LABEL, "Arcana full pyramid running on q.", ARCANA_INGEST_ARTIFACT_URL)
         val stdoutLines = mutableListOf<String>()
         val stderrLines = mutableListOf<String>()

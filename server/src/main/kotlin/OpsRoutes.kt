@@ -31,6 +31,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import net.sdfgsdfg.data.model.ARCANA_PYRAMID_RUN_LABEL
 import net.sdfgsdfg.data.model.ArcanaIngestDto
 import net.sdfgsdfg.data.model.IssueEventChangeDto
 import net.sdfgsdfg.data.model.IssueEventDto
@@ -67,6 +68,9 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.channels.SocketChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.Paths
 import java.security.MessageDigest
 import java.time.Duration
@@ -271,8 +275,18 @@ internal fun Route.opsRoutes(
         }
 
         withContext(Dispatchers.IO) {
-            arcanaIngestTargetFile.parentFile?.mkdirs()
-            arcanaIngestTargetFile.writeText(opsJson.encodeToString(ingest))
+            val body = opsJson.encodeToString(ingest)
+            ingest.requestId?.takeIf(arcanaRequestId::matches)?.let {
+                arcanaIngestTargetFile.resolveSibling("arcana-requests/$it.json").replaceJson(body)
+            }
+            val revision = ingest.stableArcanaRevision()
+            if (revision != null) {
+                arcanaIngestTargetFile.resolveSibling("arcana-revisions/$revision/stable.json").replaceJson(body)
+            }
+            if (revision == null || arcanaIngestTargetFile != defaultArcanaIngestFile ||
+                !arcanaRepo.resolve(".git").exists() || adoptedArcanaHead() == revision) {
+                arcanaIngestTargetFile.replaceJson(body)
+            }
             appendRunHistory(arcanaIngestHistoryFile, ingest.toRunSummary())
         }
         socketHub.broadcastSummary()
@@ -329,7 +343,16 @@ internal fun Route.opsRoutes(
     }
 
     get(arcanaIngestArtifactUrl) {
-        call.respondJsonArtifact(arcanaIngestTargetFile)
+        call.request.queryParameters["request_id"]?.let { id ->
+            if (!arcanaRequestId.matches(id)) return@get call.respondText("Invalid Arcana request", status = HttpStatusCode.BadRequest)
+            return@get call.respondJsonArtifact(arcanaIngestTargetFile.resolveSibling("arcana-requests/$id.json"))
+        }
+        val revision = call.request.queryParameters["revision"]
+        val run = call.request.queryParameters["run"]
+        if (revision == null && run == null) call.respondJsonArtifact(arcanaIngestTargetFile)
+        else if (revision != null && arcanaRevision.matches(revision) && run?.toLongOrNull()?.let { it > 0 } == true)
+            call.respondJsonArtifact(arcanaIngestTargetFile.resolveSibling("arcana-revisions/$revision/${run.toLong()}/receipt.json"))
+        else call.respondText("Invalid Arcana receipt", status = HttpStatusCode.BadRequest)
     }
 
     get("/api/ops/artifacts/{name}") {
@@ -337,7 +360,15 @@ internal fun Route.opsRoutes(
         if (name == null) {
             call.respondText("Not Found", status = HttpStatusCode.NotFound)
         } else {
-            val file = (arcanaIngestTargetFile.parentFile ?: resolveLogDir()).resolve(name)
+            val revision = call.request.queryParameters["revision"]
+            val run = call.request.queryParameters["run"]
+            val root = arcanaIngestTargetFile.parentFile ?: resolveLogDir()
+            val file = when {
+                revision == null && run == null -> root.resolve(name)
+                revision != null && arcanaRevision.matches(revision) && run?.toLongOrNull()?.let { it > 0 } == true ->
+                    root.resolve("arcana-revisions/$revision/${run.toLong()}/$name")
+                else -> return@get call.respondText("Invalid Arcana receipt", status = HttpStatusCode.BadRequest)
+            }
             val artifact = runCatching { opsJson.decodeFromString<TestArtifactDto>(file.readText()) }.getOrNull()
             if (artifact?.ledgerSha == null) {
                 call.respondJsonArtifact(file)
@@ -461,7 +492,16 @@ private fun opsSummary(
         status = serverPySocketStatus,
         detail = if (serverPyReady) "$serverPyTransport bridge ready." else "$serverPyTransport bridge unavailable.",
     )
-    val arcanaIngest = latestArcanaIngest(arcanaIngestFile)
+    val lastArcanaIngest = latestArcanaIngest(arcanaIngestFile)
+    val trackAdoption = !localPreview && arcanaIngestFile == defaultArcanaIngestFile && arcanaRepo.resolve(".git").exists()
+    val adopted = if (trackAdoption) adoptedArcanaHead() else null
+    val arcanaIngest = when {
+        !trackAdoption -> lastArcanaIngest
+        adopted == null -> null
+        lastArcanaIngest?.stableArcanaRevision() == adopted -> lastArcanaIngest
+        else -> latestArcanaIngest(arcanaIngestFile.resolveSibling("arcana-revisions/$adopted/stable.json"))
+            ?.takeIf { it.stableArcanaRevision() == adopted }
+    }
     val backendHistory = runHistory(historyFile)
     val backendIssues = repoIssues(backendRepo, "backend", githubIssues)
     val serverPyIssues = repoIssues(serverPyRepo, "server_py", githubIssues)
@@ -475,7 +515,9 @@ private fun opsSummary(
         },
     )
     val backendLatestRun = if (localPreview) backendCurrentRun else backendHistory.firstOrNull() ?: backendCurrentRun
-    val arcanaLatestRun = arcanaIngest?.toRunSummary()
+    val arcanaLatestRun = arcanaIngest?.toRunSummary() ?: adopted?.let {
+        TestRunSummaryDto(ARCANA_PYRAMID_RUN_LABEL, OpsStatusDto.UNKNOWN, detail = "Pending validation of ${it.take(8)}", headSha = it)
+    }
     val serverPyHistory = (runHistory(selfTestHistoryFile) + runHistory(serverPyUnitHistoryFile))
         .sortedByDescending { it.timestampMs ?: 0L }
         .ifEmpty { listOfNotNull(serverPySelfTest?.toRunSummary(), serverPyUnit) }
@@ -540,7 +582,7 @@ private fun opsSummary(
                 history = arcanaHistory,
                 issues = arcanaIssues,
                 signals = arcanaSignals,
-                note = arcanaIngest?.detail,
+                note = arcanaLatestRun?.detail,
             ),
         ),
     )
@@ -674,6 +716,29 @@ private fun latestTestRun(file: File): TestRunSummaryDto? = runCatching {
         ?.readText()
         ?.let { opsJson.decodeFromString<TestRunSummaryDto>(it) }
 }.getOrNull()
+
+internal val arcanaRequestId = Regex("[0-9a-f]{32}")
+private val arcanaRevision = Regex("[0-9a-f]{40}")
+
+private fun adoptedArcanaHead(): String? = runCatching {
+    val git = ProcessBuilder("git", "-C", arcanaRepo.path, "rev-parse", "--verify", "HEAD").start()
+    val revision = git.inputStream.bufferedReader().use { it.readLine()?.trim() }
+    if (git.waitFor() == 0) revision?.takeIf(arcanaRevision::matches) else null
+}.getOrNull()
+
+private fun ArcanaIngestDto.stableArcanaRevision(): String? = provenance?.let {
+    if (it.stable == true && it.sourceStart == it.sourceEnd && it.sourceStart?.endsWith(":clean") == true)
+        it.sourceStart?.substringBefore(':')?.takeIf(arcanaRevision::matches) else null
+}
+
+private fun File.replaceJson(body: String) {
+    val directory = Files.createDirectories(parentFile.toPath())
+    val staging = Files.createTempFile(directory, "arcana-", ".tmp")
+    try {
+        Files.writeString(staging, body)
+        Files.move(staging, toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+    } finally { Files.deleteIfExists(staging) }
+}
 
 private fun latestArcanaIngest(file: File = defaultArcanaIngestFile): ArcanaIngestDto? = runCatching {
     file.takeIf { it.isFile }
@@ -1318,6 +1383,7 @@ private fun ArcanaIngestDto.toRunSummary() = TestRunSummaryDto(
     url = url,
     coveragePct = coveragePct,
     provenance = provenance,
+    headSha = stableArcanaRevision(),
 )
 
 internal fun SelfTestSummaryDto.toRunSummary() = TestRunSummaryDto(

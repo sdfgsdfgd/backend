@@ -573,6 +573,7 @@ data class ArcanaIngestDto(
     val issues: IssueSummaryDto = IssueSummaryDto(),
     val runs: List<TestRunSummaryDto> = emptyList(),
     val provenance: EvidenceProvenanceDto? = null,
+    @SerialName("request_id") val requestId: String? = null,
 )
 
 @Serializable

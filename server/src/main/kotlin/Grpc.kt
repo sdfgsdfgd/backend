@@ -550,10 +550,15 @@ internal fun loadWorkflowSelfTestResult(workflowUrl: String): SelfTestResultDto?
 
 private fun loadLastSelfTestResult(zenRunId: String? = null): SelfTestResultDto? {
     val latest = runCatching { heartbeatJson.decodeFromString<SelfTestResultDto>(selfTestResultFile.readText()) }.getOrNull()
-    if (zenRunId == null || latest?.zenRunId == zenRunId) return latest
-    val receipt = File(zenAutofixStatusFile.parentFile, "${zenRunId.removePrefix("autofix-")}/verification-selftest.json")
+    if (zenRunId == null) return latest
+    val folder = File(zenAutofixStatusFile.parentFile, zenRunId.removePrefix("autofix-"))
+    val repairHead = runCatching { heartbeatJson.parseToJsonElement(folder.resolve("status.json").readText()).jsonObject }
+        .getOrNull()?.takeIf { it["run_id"]?.jsonPrimitive?.contentOrNull == zenRunId }
+        ?.get("git")?.jsonObject?.get("repair_head")?.jsonPrimitive?.contentOrNull?.takeIf { it.matches(Regex("[0-9a-f]{40}")) }
+    val receipt = folder.resolve(repairHead?.let { "verification-$it.json" } ?: "verification-selftest.json")
     return runCatching { heartbeatJson.decodeFromString<SelfTestResultDto>(receipt.readText()) }.getOrNull()
-        ?.takeIf { it.zenRunId == zenRunId }
+        ?.takeIf { it.zenRunId == zenRunId && (repairHead == null || it.headSha == repairHead) }
+        ?: latest?.takeIf { it.zenRunId == zenRunId && (repairHead == null || it.headSha == repairHead) }
         ?: SelfTestResultDto(ok = false, textExcerpt = "", rawError = "Zen verification has not produced a result",
             zenRunId = zenRunId, timestampMs = System.currentTimeMillis())
 }

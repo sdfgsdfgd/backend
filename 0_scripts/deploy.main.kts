@@ -4,6 +4,9 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.io.StringReader
 import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.net.Socket
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -20,7 +23,7 @@ val port: Int = 80
 val postgresPort: Int = 5432
 val javaHome: String = "/usr/lib/jvm/java-21-openjdk-amd64"
 val qHost: String = "q"
-val qArcanaDir: String = "~/Desktop/py/arcana"
+val qArcanaCheckout: String = "~/Desktop/py/arcana"
 val qArcanaUnitTests: String = "z_tests_n_benchmarks/unit"
 val qArcanaIntegrationTests: String = "z_tests_n_benchmarks/integration"
 val qArcanaE2eTests: String = "z_tests_n_benchmarks/e2e"
@@ -227,10 +230,35 @@ fun Map<String, String>.jsonObject(): String = entries.joinToString(prefix = "{"
     "${key.jsonString()}:${value.jsonString()}"
 }
 
-fun arcanaSmoke(): Unit = if (!runningOnQ) {
+fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (!runningOnQ) {
+    require(adopted == null) { "Adoption validation runs on q" }
     qRun("cd ~/Desktop/kotlin/backend && /home/x/.sdkman/candidates/kotlin/current/bin/kotlin $scriptPath arcana-smoke")
     Unit
 } else withRuntimeLock("Arcana validation") {
+    if (adopted == null) {
+        runArcanaLayers(qArcanaCheckout, requestId)
+    } else {
+        require(adopted.matches(Regex("[0-9a-f]{40}")))
+        val receipt = logs.resolve("arcana-revisions/$adopted/stable.json")
+        if (receipt.isFile) return@withRuntimeLock log("✓", "Arcana $adopted already validated")
+        val checkout = Files.createTempDirectory("arcana-adopt-").toFile()
+        val target = checkout.path.shellQuote()
+        try {
+            qRun("git -C $qArcanaCheckout worktree add --detach $target $adopted")
+            // Reuse the installed environment only for the same requirements. Keep .venv an ignored directory.
+            if (qRun("cd $qArcanaCheckout && cmp -s requirements.txt $target/requirements.txt && test -x .venv/bin/python", check = false, quiet = true).code == 0) {
+                qRun("mkdir $target/.venv && find $qArcanaCheckout/.venv -mindepth 1 -maxdepth 1 -exec ln -st $target/.venv {} +")
+            }
+            runArcanaLayers(target)
+        } finally {
+            qRun("git -C $qArcanaCheckout worktree remove --force $target", check = false)
+            checkout.deleteRecursively()
+        }
+    }
+}
+
+fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
+    require(requestId == null || requestId.matches(Regex("[0-9a-f]{32}")))
     log("◆", "q arcana full pyramid")
     fun evidenceIdentity() = qGitIdentity(qArcanaDir) to mapOf(
         "server_py" to qGitIdentity("~/Desktop/py/server_py"),
@@ -382,6 +410,7 @@ fun arcanaSmoke(): Unit = if (!runningOnQ) {
         "\"stable\":$evidenceStable",
         "\"toolchain\":${toolchain.jsonString()}",
     ).joinToString(prefix = "{", postfix = "}")
+    val runDir = logs.resolve("arcana-revisions/$head/$startedAtMs").apply { mkdirs() }
     fun writeLayerArtifact(result: LayerResult) {
         val cases = result.cases.joinToString(prefix = "[", postfix = "]") { case ->
             listOfNotNull(
@@ -407,10 +436,14 @@ fun arcanaSmoke(): Unit = if (!runningOnQ) {
             "\"cases\":$cases",
             "\"provenance\":$provenance",
         ).joinToString(prefix = "{", postfix = "}")
-        val artifactFile = logs.resolve(fileName).apply { writeText(artifact) }
-        if (!runningOnQ) {
-            qRun("mkdir -p ~/Desktop/kotlin/backend/0_scripts/logs")
-            run("scp ${artifactFile.absolutePath.shellQuote()} $qHost:~/Desktop/kotlin/backend/0_scripts/logs/$fileName")
+        runDir.resolve(fileName).writeText(artifact)
+        // Existing direct artifact consumers follow the currently adopted checkout.
+        if (qRun("cd $qArcanaCheckout && git rev-parse HEAD", quiet = true).out.trim() == head) {
+            val temp = Files.createTempFile(logs.toPath(), "arcana-layer-", ".tmp")
+            try {
+                Files.writeString(temp, artifact)
+                Files.move(temp, logs.resolve(fileName).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } finally { Files.deleteIfExists(temp) }
         }
     }
     results.forEach(::writeLayerArtifact)
@@ -430,7 +463,7 @@ fun arcanaSmoke(): Unit = if (!runningOnQ) {
         "\"status\":${(if (result.code == 0 && evidenceStable) "OK" else "FAIL").jsonString()}",
         "\"duration_ms\":${result.durationMs}",
         "\"detail\":${result.summary.jsonString()}",
-        "\"artifact_url\":${arcanaLayerArtifactUrl(result.layer.label).jsonString()}",
+        "\"artifact_url\":${(arcanaLayerArtifactUrl(result.layer.label) + "?revision=$head&run=$startedAtMs").jsonString()}",
     ).joinToString(prefix = "{", postfix = "}")
 
     val payload = listOfNotNull(
@@ -439,11 +472,13 @@ fun arcanaSmoke(): Unit = if (!runningOnQ) {
         "\"timestamp_ms\":$startedAtMs",
         "\"duration_ms\":$durationMs",
         "\"detail\":${detail.jsonString()}",
-        "\"url\":${arcanaIngestArtifactUrl.jsonString()}",
+        "\"url\":${(arcanaIngestArtifactUrl + "?revision=$head&run=$startedAtMs").jsonString()}",
+        requestId?.let { "\"request_id\":${it.jsonString()}" },
         coverageField,
         "\"runs\":[${results.joinToString(",") { layerPayload(it) }}]",
         "\"provenance\":$provenance",
     ).joinToString(prefix = "{", postfix = "}")
+    runDir.resolve("receipt.json").writeText(payload)
     qRun("curl -fsS -X POST http://127.0.0.1/api/ops/ingest/arcana -H 'Content-Type: application/json' --data-binary ${payload.shellQuote()}")
     if (status != "OK") fail("q arcana full pyramid failed: ${results.joinToString("; ") { "${it.layer.label}: ${it.summary}" }}")
     log("✓", "q arcana full pyramid passed: $summary")
@@ -814,7 +849,8 @@ fun dispatch(command: String) {
         "status" -> status()
         "smoke", "local-smoke" -> localSmoke()
         "public-smoke" -> publicSmoke()
-        "arcana-smoke" -> arcanaSmoke()
+        "arcana-smoke" -> arcanaSmoke(requestId = args.getOrNull(1))
+        "arcana-adopt" -> arcanaSmoke(args[1])
         "local-tests" -> localTests()
         "all-tests" -> allTests()
         "verify" -> gradle(":verifyServer :installServer")

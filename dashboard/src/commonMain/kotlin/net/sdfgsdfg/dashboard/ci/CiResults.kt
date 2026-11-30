@@ -196,7 +196,7 @@ private fun CiRepoCard(repo: RepoHealthDto, generatedAtMs: Long, modifier: Modif
                     Text(repo.name, color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Text(repo.ciRole(), color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                StatusPill(repair?.label ?: if (working) "CI running" else status.name, accent)
+                StatusPill(repair?.label ?: if (working) "CI running" else if (repo.id == "arcana" && repo.latestRun?.headSha != null && status == OpsStatusDto.UNKNOWN) "Pending" else status.name, accent)
             }
             if (repo.id == "server_py") ServerPyRows(repo, runs, generatedAtMs) else TestClassificationPanel(repo, runs, generatedAtMs)
         }
