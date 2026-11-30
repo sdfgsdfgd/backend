@@ -245,19 +245,18 @@ fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (
         val target = checkout.path.shellQuote()
         try {
             qRun("git -C $qArcanaCheckout worktree add --detach $target $adopted")
-            // Reuse the installed environment only for the same requirements. Keep .venv an ignored directory.
-            if (qRun("cd $qArcanaCheckout && cmp -s requirements.txt $target/requirements.txt && test -x .venv/bin/python", check = false, quiet = true).code == 0) {
-                qRun("mkdir $target/.venv && find $qArcanaCheckout/.venv -mindepth 1 -maxdepth 1 -exec ln -st $target/.venv {} +")
-            }
-            runArcanaLayers(target)
+            val sameEnvironment = qRun("cd $qArcanaCheckout && cmp -s requirements.txt $target/requirements.txt && test -x .venv/bin/python",
+                check = false, quiet = true).code == 0
+            runArcanaLayers(target, venv = if (sameEnvironment) "$qArcanaCheckout/.venv" else "$target/.venv")
         } finally {
             qRun("git -C $qArcanaCheckout worktree remove --force $target", check = false)
-            checkout.deleteRecursively()
+            Files.deleteIfExists(checkout.toPath())
         }
     }
 }
 
-fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
+fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String = "$qArcanaDir/.venv") {
+    val python = "$venv/bin/python"
     require(requestId == null || requestId.matches(Regex("[0-9a-f]{32}")))
     log("◆", "q arcana full pyramid")
     fun evidenceIdentity() = qGitIdentity(qArcanaDir) to mapOf(
@@ -277,18 +276,18 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
         """
         set -euo pipefail
         cd $qArcanaDir
-        if [ ! -x .venv/bin/python ]; then
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -r requirements.txt
+        if [ ! -x $python ]; then
+          python3 -m venv $venv
+          $python -m pip install --upgrade pip
+          $python -m pip install -r requirements.txt
         fi
-        .venv/bin/python -m pip show coverage >/dev/null 2>&1 || .venv/bin/python -m pip install coverage
+        $python -m pip show coverage >/dev/null 2>&1 || $python -m pip install coverage
         """.trimIndent(),
     )
-    val toolchain = qRun("cd $qArcanaDir && .venv/bin/python --version && .venv/bin/python -m pytest --version", quiet = true)
+    val toolchain = qRun("cd $qArcanaDir && $python --version && $python -m pytest --version", quiet = true)
         .out.lineSequence().filter(String::isNotBlank).joinToString(" | ")
 
-    qRun("cd $qArcanaDir && .venv/bin/python -m coverage erase")
+    qRun("cd $qArcanaDir && $python -m coverage erase")
 
     data class Layer(val label: String, val paths: String, val coverage: Boolean = false, val appendCoverage: Boolean = false)
     data class LayerCase(val scope: String?, val name: String, val status: String, val durationMs: Long?, val detail: String?)
@@ -355,7 +354,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
             cd $qArcanaDir
             xml=${'$'}(mktemp)
             set +e
-            .venv/bin/python -m coverage run ${append}--source=. --omit='z_tests_n_benchmarks/*' -m pytest ${layer.paths} -q --junitxml "${'$'}xml"
+            $python -m coverage run ${append}--source=. --omit='z_tests_n_benchmarks/*' -m pytest ${layer.paths} -q --junitxml "${'$'}xml"
             rc=${'$'}?
             printf '\n__ARCANA_JUNIT_START__\n'
             cat "${'$'}xml" 2>/dev/null || true
@@ -369,7 +368,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
             cd $qArcanaDir
             xml=${'$'}(mktemp)
             set +e
-            .venv/bin/python -m pytest ${layer.paths} -q --junitxml "${'$'}xml"
+            $python -m pytest ${layer.paths} -q --junitxml "${'$'}xml"
             rc=${'$'}?
             printf '\n__ARCANA_JUNIT_START__\n'
             cat "${'$'}xml" 2>/dev/null || true
@@ -378,7 +377,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
             exit ${'$'}rc
             """.trimIndent()
         }
-        val result = qRun(command, check = false)
+        val result = qRun("export ARCANA_VENV=$venv\n$command", check = false)
         return LayerResult(layer, result.code, result.out, (System.nanoTime() - layerStarted) / 1_000_000)
     }
 
@@ -389,7 +388,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null) {
         Layer("benchmarks", qArcanaBenchmarkTests),
     )
     val results = layers.map(::runLayer)
-    val coveragePct = qRun("cd $qArcanaDir && .venv/bin/python -m coverage report --format=total", check = false, quiet = true)
+    val coveragePct = qRun("cd $qArcanaDir && $python -m coverage report --format=total", check = false, quiet = true)
         .out
         .lineSequence()
         .mapNotNull { it.trim().removeSuffix("%").toDoubleOrNull()?.takeIf { pct -> pct in 0.0..100.0 } }
