@@ -62,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -216,7 +217,14 @@ private data class XRepoPreview(
     val updated: String,
 )
 
-private data class XInputRequestUi(val kind: String, val prompt: String, val allowEmpty: Boolean)
+private data class XInputChoice(val value: String, val label: String)
+private data class XInputRequestUi(
+    val kind: String,
+    val prompt: String,
+    val allowEmpty: Boolean,
+    val sequence: Long?,
+    val choices: List<XInputChoice>,
+)
 private data class XInputUi(
     val placeholder: String,
     val action: String? = null,
@@ -224,6 +232,7 @@ private data class XInputUi(
     val enabled: Boolean = true,
     val notice: XSyncUiState? = null,
     val detail: String? = null,
+    val choices: List<XInputChoice> = emptyList(),
 )
 @Immutable
 internal data class XArcanaActivity(val id: String, val label: String)
@@ -395,8 +404,18 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
         sessionState = sessionStateEvent?.structured?.payload,
         pendingInput = runtimeEvents.lastOrNull { it.structured?.type == "input_request" }
             ?.takeIf { (it.sequence ?: 0) > inputBoundary }
-            ?.structured?.payload
-            ?.let { XInputRequestUi(it.field("kind"), it.field("prompt"), it.boolean("allow_empty") != false) },
+            ?.let { event ->
+                val payload = event.structured?.payload ?: return@let null
+                val kind = payload.field("kind")
+                val choices = if (kind == "provider_recovery") {
+                    (payload["options"] as? JsonArray).orEmpty().mapNotNull {
+                        val option = it as? JsonObject ?: return@mapNotNull null
+                        val value = option.field("value").takeIf(String::isNotBlank) ?: return@mapNotNull null
+                        XInputChoice(value, option.field("label").ifBlank { value })
+                    }
+                } else emptyList()
+                XInputRequestUi(kind, payload.field("prompt"), payload.boolean("allow_empty") != false, event.sequence, choices)
+            },
         runtimeState = runtimeStateEvent?.state,
         replayGap = runtimeEvents.lastOrNull { it.xReplayGap },
         exitCode = runtimeStateEvent?.exitCode,
@@ -516,6 +535,7 @@ internal fun ArcanaSessionsTab(
     val sessionState = runtimeView.sessionState
     val runtimeModel = if (phase == XPhase.SESSION) ArcanaModelOption.fromWire(sessionState?.field("model")) else null
     val pendingInput = runtimeView.pendingInput
+    var recoverySubmitted by remember(runtimeId, pendingInput?.sequence) { mutableStateOf(false) }
     val awaitingAcceptance = sessionState?.field("status") == "awaiting_acceptance" && pendingInput?.kind == "objective_acceptance"
     val runtimeState = runtimeView.runtimeState
     val live = runtimeState?.isActiveRuntime == true && sessionState?.field("status") != "concluded"
@@ -541,10 +561,12 @@ internal fun ArcanaSessionsTab(
         XPhase.REPOSITORIES -> XInputUi("Filter repositories · ↑↓ select · Enter open")
         XPhase.WORKSPACE -> XInputUi("Describe the first turn · Enter create ${selectedAgent.label}")
         XPhase.SESSION -> {
+            val choices = pendingInput?.choices.orEmpty().takeIf { connected }.orEmpty()
             val sandboxed = sessionState?.boolean("sandboxed") == true
             val changesKnown = sessionState?.boolean("changes_known") == true
             val canAccept = !sandboxed || changesKnown
             val enabled = live && when {
+                choices.isNotEmpty() -> !recoverySubmitted
                 pendingInput != null -> (pendingInput.allowEmpty && (!awaitingAcceptance || canAccept)) || query.text.isNotBlank()
                 else -> query.text.isNotBlank()
             }
@@ -566,13 +588,14 @@ internal fun ArcanaSessionsTab(
                 action,
                 if (query.text.isNotBlank()) Color(0xFF56307D) else Color(0xFF856321),
                 enabled,
+                choices = choices,
             )
         }
     }.let { input ->
         input.copy(
             action = if (canRetry) "Retry" else input.action,
             actionColor = if (canRetry) Color(0xFF856321) else input.actionColor,
-            enabled = canRetry || (input.enabled && composerNotice == null),
+            enabled = if (input.choices.isNotEmpty()) input.enabled else canRetry || (input.enabled && composerNotice == null),
             notice = composerNotice,
             detail = if (!connected) socketState.detail else if (phase == XPhase.WORKSPACE && workspaceStatus.stage == XSyncStage.ERROR)
                 workspaceStatus.message else null,
@@ -981,7 +1004,8 @@ internal fun ArcanaSessionsTab(
         pendingStart = null
         workspaceStatus = XSyncUiState(XSyncStage.INITIALIZING, 0, "Preparing ${repo.name}…")
     }
-    fun send() {
+    fun send(choice: String? = null) {
+        if (choice != null && phase != XPhase.SESSION) return
         if (!connected) { reconnect(); return }
         if (phase == XPhase.REPOSITORIES && repositoryStatus.stage == XSyncStage.ERROR) { reconnect(); return }
         composerError = null
@@ -1027,6 +1051,8 @@ internal fun ArcanaSessionsTab(
             }
             XPhase.SESSION -> runtimeId?.let { runtime ->
                 if (!inputUi.enabled) return
+                if (choice != null && (recoverySubmitted || inputUi.choices.none { it.value == choice })) return
+                if (choice == null && inputUi.choices.isNotEmpty()) return
                 if (!sendSessionCommand(
                         OpsSessionCommandDto(
                             requestId = "input-${Clock.System.now().toEpochMilliseconds()}",
@@ -1035,7 +1061,7 @@ internal fun ArcanaSessionsTab(
                             agent = selectedAgent.wire,
                             runtimeId = runtime,
                             sessionId = activeSessionId,
-                            text = query.text,
+                            text = choice ?: query.text,
                         ),
                     )
                 ) {
@@ -1044,7 +1070,7 @@ internal fun ArcanaSessionsTab(
                     return
                 }
                 arcanaSubmitting = selectedAgent == XAgent.ARCANA
-                clearComposer()
+                if (choice == null) clearComposer() else recoverySubmitted = true
             }
         }
     }
@@ -1127,6 +1153,7 @@ internal fun ArcanaSessionsTab(
                     true
                 } else false
                 Key.Spacebar -> when {
+                    inputUi.choices.isNotEmpty() -> false
                     spacePress != null -> true
                     !modified -> {
                         spacePress = XSpacePress(query)
@@ -1140,7 +1167,7 @@ internal fun ArcanaSessionsTab(
                     else -> false
                 }
                 Key.Escape -> if (!modified && phase != XPhase.REPOSITORIES) { back(); true } else false
-                Key.Enter, Key.NumPadEnter -> if (!modified) { send(); true } else false
+                Key.Enter, Key.NumPadEnter -> if (!modified && inputUi.choices.isEmpty()) { send(); true } else false
                 else -> false
             }
         }
@@ -1753,7 +1780,7 @@ private fun XWideBody(
     onQueryChanged: (TextFieldValue) -> Unit,
     onAudioToggle: () -> Unit,
     onArcanaActivityObserved: () -> Unit,
-    onSend: () -> Unit,
+    onSend: (String?) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().padding(
         if (phase == XPhase.WORKSPACE) PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp) else PaddingValues(18.dp),
@@ -1825,7 +1852,7 @@ private fun XCompactBody(
     onQueryChanged: (TextFieldValue) -> Unit,
     onAudioToggle: () -> Unit,
     onArcanaActivityObserved: () -> Unit,
-    onSend: () -> Unit,
+    onSend: (String?) -> Unit,
 ) {
     Column(Modifier.fillMaxSize().padding(
         if (phase == XPhase.WORKSPACE) PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp) else PaddingValues(14.dp),
@@ -1949,7 +1976,7 @@ private fun XRightStage(
     onQueryChanged: (TextFieldValue) -> Unit,
     onAudioToggle: () -> Unit,
     onArcanaActivityObserved: () -> Unit,
-    onSend: () -> Unit,
+    onSend: (String?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val inputFocusRequester = remember { FocusRequester() }
@@ -1960,8 +1987,8 @@ private fun XRightStage(
     LaunchedEffect(arcanaSubmitting, projection.activity) {
         if (arcanaSubmitting && projection.activity != null) onArcanaActivityObserved()
     }
-    LaunchedEffect(phase, windowFocused) {
-        if (windowFocused) runCatching { inputFocusRequester.requestFocus() }
+    LaunchedEffect(phase, windowFocused, inputUi.choices.isEmpty()) {
+        if (windowFocused && inputUi.choices.isEmpty()) runCatching { inputFocusRequester.requestFocus() }
     }
     val inputBias = animateFloatAsState(
         if (phase == XPhase.REPOSITORIES) 0.62f else 1f,
@@ -2042,20 +2069,33 @@ private fun XRightStage(
                         modifier = Modifier.padding(top = 6.dp))
                 }
             }
-            XLuxuryInput(
-                value = query,
-                onValueChange = onQueryChanged,
-                placeholder = inputUi.placeholder,
-                focusRequester = inputFocusRequester,
-                actionLabel = inputUi.action,
-                actionColor = inputUi.actionColor,
-                enabled = inputUi.enabled,
-                working = working,
-                mode = composerMode,
-                onAudioToggle = onAudioToggle,
-                onSend = onSend,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (inputUi.choices.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(inputUi.placeholder, color = amber, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                    inputUi.choices.forEach { choice ->
+                        key(choice.value) {
+                            TextButton(onClick = { onSend(choice.value) }, enabled = inputUi.enabled) {
+                                Text(choice.label)
+                            }
+                        }
+                    }
+                }
+            } else {
+                XLuxuryInput(
+                    value = query,
+                    onValueChange = onQueryChanged,
+                    placeholder = inputUi.placeholder,
+                    focusRequester = inputFocusRequester,
+                    actionLabel = inputUi.action,
+                    actionColor = inputUi.actionColor,
+                    enabled = inputUi.enabled,
+                    working = working,
+                    mode = composerMode,
+                    onAudioToggle = onAudioToggle,
+                    onSend = { onSend(null) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }) { measurables, constraints ->
         val width = constraints.maxWidth
@@ -2712,7 +2752,9 @@ private fun XProtocolEvent(event: OpsSessionEventDto, modifier: Modifier = Modif
         response.field("decision").ifBlank { response.field("action") }
     }.orEmpty()
     val resolutionKey = resolution.lowercase()
-    val options = (payload["options"] as? JsonArray).orEmpty().map { it.display(80) }.filter(String::isNotBlank)
+    val options = (payload["options"] as? JsonArray).orEmpty().map { option ->
+        if (payload.field("kind") == "provider_recovery" && option is JsonObject) option.field("label") else option.display(80)
+    }.filter(String::isNotBlank)
     val color = when {
         input -> amber
         timeout -> rose
