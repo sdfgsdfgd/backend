@@ -31,6 +31,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import net.sdfgsdfg.data.model.OpsAgentDto
 import net.sdfgsdfg.data.model.OpsArcanaModeDto
+import net.sdfgsdfg.data.model.ArcanaModelOption
 import net.sdfgsdfg.data.model.OpsPacingProfileDto
 import net.sdfgsdfg.data.model.OpsSessionActionDto
 import net.sdfgsdfg.data.model.OpsSessionChannelDto
@@ -460,17 +461,6 @@ internal interface OpsAgentAdapter {
 
 private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAdapter {
     private val json = Json { ignoreUnknownKeys = true }
-    private val models = setOf(
-        "latest-pro",
-        "latest-thinking-standard",
-        "latest-thinking-heavy",
-        "5.6-pro",
-        "5.6-thinking-standard",
-        "5.6-thinking-heavy",
-        "deepseek",
-        "deepseek-expert",
-        "deepseek-instant",
-    )
     private val home = arcanaRepo
     private val entry get() = File(home, "arcana")
 
@@ -508,6 +498,9 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
         lifecycle: suspend (OpsSessionStateDto, String?, String?, Int?) -> Unit,
     ): OpsAgentProcess = withContext(Dispatchers.IO) {
         check(entry.canExecute()) { "Arcana is not installed at ${home.path}" }
+        val model = request.model?.let { wire ->
+            requireNotNull(ArcanaModelOption.fromWire(wire)) { "Unsupported Arcana model: $wire" }
+        }
         val args = buildList {
             add(entry.absolutePath)
             addAll(listOf("--path", request.workspace.path, if (request.auto) "--auto" else "--manual", "--stdio"))
@@ -518,13 +511,15 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
                 OpsArcanaModeDto.ISSUES -> add("--issues")
                 OpsArcanaModeDto.GENERAL -> add("--general")
             }
-            request.model?.let {
-                require(it in models) { "Unsupported Arcana model: $it" }
-                addAll(listOf("--model", it))
+            if (model != null) {
+                addAll(listOf("--model", model.cliModel))
+                model.apiEffort?.let { addAll(listOf("--api", "--thinking-effort", it)) }
             }
-            if (request.noPace == true) add("--no-pace")
-            request.paceMinSeconds?.let { addAll(listOf("--pace-min-seconds", it.toString())) }
-            request.paceMaxSeconds?.let { addAll(listOf("--pace-max-seconds", it.toString())) }
+            if (model?.apiEffort == null) {
+                if (request.noPace == true) add("--no-pace")
+                request.paceMinSeconds?.let { addAll(listOf("--pace-min-seconds", it.toString())) }
+                request.paceMaxSeconds?.let { addAll(listOf("--pace-max-seconds", it.toString())) }
+            }
             request.resumeSessionId?.let { addAll(listOf("--resume-session", it)) }
             request.initialInput.takeIf(String::isNotBlank)?.let { addAll(listOf("--query", it)) }
         }

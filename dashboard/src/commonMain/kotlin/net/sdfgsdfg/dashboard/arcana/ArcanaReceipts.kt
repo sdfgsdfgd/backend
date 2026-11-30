@@ -71,6 +71,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import net.sdfgsdfg.data.model.ArcanaModelOption
 import net.sdfgsdfg.data.model.OpsSessionEventDto
 
 private const val ARCANA_TELEMETRY_SCHEMA = "arcana.telemetry.v1"
@@ -382,7 +383,7 @@ private fun XTelemetryChip(receipt: XTelemetryReceipt, debugTelemetry: Boolean) 
             receipt.tracePath,
         ).any(String::isNotBlank)
     }
-    val hint = remember(receipt.kind) { receipt.xTelemetryHint() }
+    val hint = remember(receipt.kind, receipt.model) { receipt.xTelemetryHint() }
     val tone = receipt.xTelemetryTone()
     val shape = RoundedCornerShape(10.dp)
     TooltipBox(
@@ -476,18 +477,20 @@ private fun XTelemetryReceipt.xTelemetryTone() = when {
 }
 
 private fun XTelemetryReceipt.xTelemetrySummary(): String {
-    val modelLabel = XArcanaModel.entries.firstOrNull { it.wire == model }?.compact ?: model
+    val option = ArcanaModelOption.fromWire(model)
+    val modelLabel = option?.label ?: model
+    val transport = option?.family?.transport?.name ?: "RPC"
     return when (kind) {
         "transport" -> buildList {
             add(
                 when {
-                    status == "failed" -> "RPC failed"
+                    status == "failed" -> "$transport failed"
                     traceStatus == "retained" -> "RPC · trace retained"
                     outcome.startsWith("reclaimed") -> "RPC recovered"
                     outcome == "retrying" || outcome == "reconnecting" -> "RPC retrying"
-                    status == "started" || status == "running" -> "RPC running"
+                    status == "started" || status == "running" -> "$transport running"
                     outcome == "provider_throttle" -> "RPC throttled"
-                    else -> "RPC"
+                    else -> transport
                 },
             )
             modelLabel.takeIf(String::isNotBlank)?.let(::add)
@@ -512,7 +515,8 @@ private fun XTelemetryReceipt.xTelemetrySummary(): String {
 }
 
 private fun XTelemetryReceipt.xTelemetryHint() = when (kind) {
-    "transport" -> "Transport receipt · hover provenance · click for RPC and packet-trace detail"
+    "transport" -> if (ArcanaModelOption.fromWire(model)?.apiEffort != null) "DeepSeek API request and token usage"
+        else "Transport receipt · hover provenance · click for RPC and packet-trace detail"
     "json_repair" -> "JSON repair receipt · click for ordered validation and repair detail"
     else -> "Operational receipt · click for detail"
 }

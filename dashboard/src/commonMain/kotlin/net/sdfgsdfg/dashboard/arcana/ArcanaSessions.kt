@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -52,6 +54,8 @@ import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
@@ -133,6 +137,9 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import net.sdfgsdfg.data.model.ArcanaModelFamily
+import net.sdfgsdfg.data.model.ArcanaModelOption
+import net.sdfgsdfg.data.model.ArcanaTransport
 import net.sdfgsdfg.data.model.OPS_CAPABILITY_SESSIONS_RUN
 import net.sdfgsdfg.data.model.OpsAgentDto
 import net.sdfgsdfg.data.model.OpsArcanaModeDto
@@ -166,25 +173,8 @@ private enum class XAgent(val label: String, val wire: OpsAgentDto) {
     CODEX("Codex", OpsAgentDto.CODEX),
 }
 
-internal enum class XArcanaModel(val label: String, val compact: String, val wire: String) {
-    DEEPSEEK("DeepSeek · DeepThink", "DeepSeek", "deepseek"),
-    GPT_6_THINKING_STANDARD("GPT-6 · Medium", "6 Medium", "latest-thinking-standard"),
-    GPT_6_THINKING_HEAVY("GPT-6 · Extra High", "6 Extra High", "latest-thinking-heavy"),
-    GPT_6_PRO("GPT-6 · Pro", "6 Pro", "latest-pro"),
-    GPT_56_THINKING_STANDARD("GPT 5.6 · Medium", "5.6 Medium", "5.6-thinking-standard"),
-    GPT_56_THINKING_HEAVY("GPT 5.6 · Extra High", "5.6 Extra High", "5.6-thinking-heavy"),
-    GPT_56_PRO("GPT 5.6 Pro", "5.6 Pro", "5.6-pro");
-
-    companion object {
-        fun fromWire(value: String?) = if (value in setOf("deepseek-expert", "deepseek-instant")) DEEPSEEK
-            else entries.firstOrNull { it.wire == value } ?: GPT_6_PRO
-    }
-}
-
-private val XArcanaModel.pacingProvider get() = if (wire.startsWith("deepseek")) "deepseek" else "chatgpt"
-
 private data class XArcanaLaunch(
-    val model: XArcanaModel,
+    val model: ArcanaModelOption,
     val noPace: Boolean,
     val paceProvider: String?,
     val paceMinSeconds: Double?,
@@ -194,10 +184,11 @@ private data class XArcanaLaunch(
     val sandbox: Boolean,
     val debugTelemetry: Boolean,
     val mode: OpsArcanaModeDto,
-)
-
-private fun XArcanaLaunch.paceFor(provider: String) =
-    if (paceProvider == provider && paceMinSeconds != null && paceMaxSeconds != null) paceMinSeconds to paceMaxSeconds else null
+) {
+    val paceOverride = if (model.pacingProvider != null && paceProvider == model.pacingProvider &&
+        paceMinSeconds != null && paceMaxSeconds != null
+    ) paceMinSeconds to paceMaxSeconds else null
+}
 
 private fun Double.xPaceDuration(): String {
     val seconds = roundToInt()
@@ -455,7 +446,7 @@ internal fun ArcanaSessionsTab(
     var arcana by remember {
         mutableStateOf(
             XArcanaLaunch(
-                XArcanaModel.fromWire(readDashboardPref("ops.x.arcana.model")),
+                ArcanaModelOption.fromWire(readDashboardPref("ops.x.arcana.model")) ?: ArcanaModelOption.default,
                 readDashboardPref("ops.x.arcana.noPace")?.toBooleanStrictOrNull() ?: false,
                 readDashboardPref("ops.x.arcana.paceProvider")?.takeIf(String::isNotBlank),
                 readDashboardPref("ops.x.arcana.paceMinSeconds")?.toDoubleOrNull(),
@@ -523,6 +514,7 @@ internal fun ArcanaSessionsTab(
     val currentSelectedRepo by rememberUpdatedState(selectedRepo)
     val runtimeView = rememberXRuntimeView(sessionLedger, runtimeId)
     val sessionState = runtimeView.sessionState
+    val runtimeModel = if (phase == XPhase.SESSION) ArcanaModelOption.fromWire(sessionState?.field("model")) else null
     val pendingInput = runtimeView.pendingInput
     val awaitingAcceptance = sessionState?.field("status") == "awaiting_acceptance" && pendingInput?.kind == "objective_acceptance"
     val runtimeState = runtimeView.runtimeState
@@ -718,9 +710,9 @@ internal fun ArcanaSessionsTab(
             agent = summary.agent,
             sessionId = summary.sessionId,
             model = arcana.model.wire.takeIf { summary.agent == OpsAgentDto.ARCANA },
-            noPace = arcana.noPace.takeIf { summary.agent == OpsAgentDto.ARCANA },
-            paceMinSeconds = arcana.paceFor(arcana.model.pacingProvider)?.first.takeIf { summary.agent == OpsAgentDto.ARCANA && !arcana.noPace },
-            paceMaxSeconds = arcana.paceFor(arcana.model.pacingProvider)?.second.takeIf { summary.agent == OpsAgentDto.ARCANA && !arcana.noPace },
+            noPace = arcana.noPace.takeIf { summary.agent == OpsAgentDto.ARCANA && arcana.model.pacingProvider != null },
+            paceMinSeconds = arcana.paceOverride?.first.takeIf { summary.agent == OpsAgentDto.ARCANA && !arcana.noPace },
+            paceMaxSeconds = arcana.paceOverride?.second.takeIf { summary.agent == OpsAgentDto.ARCANA && !arcana.noPace },
             auto = arcana.auto.takeIf { summary.agent == OpsAgentDto.ARCANA },
             indexSync = arcana.indexSync.takeIf { summary.agent == OpsAgentDto.ARCANA },
             sandbox = arcana.sandbox.takeIf { summary.agent == OpsAgentDto.ARCANA },
@@ -1023,9 +1015,9 @@ internal fun ArcanaSessionsTab(
                     agent = selectedAgent.wire,
                     text = prompt,
                     model = arcana.model.wire.takeIf { selectedAgent == XAgent.ARCANA },
-                    noPace = arcana.noPace.takeIf { selectedAgent == XAgent.ARCANA },
-                    paceMinSeconds = arcana.paceFor(arcana.model.pacingProvider)?.first.takeIf { selectedAgent == XAgent.ARCANA && !arcana.noPace },
-                    paceMaxSeconds = arcana.paceFor(arcana.model.pacingProvider)?.second.takeIf { selectedAgent == XAgent.ARCANA && !arcana.noPace },
+                    noPace = arcana.noPace.takeIf { selectedAgent == XAgent.ARCANA && arcana.model.pacingProvider != null },
+                    paceMinSeconds = arcana.paceOverride?.first.takeIf { selectedAgent == XAgent.ARCANA && !arcana.noPace },
+                    paceMaxSeconds = arcana.paceOverride?.second.takeIf { selectedAgent == XAgent.ARCANA && !arcana.noPace },
                     auto = arcana.auto.takeIf { selectedAgent == XAgent.ARCANA },
                     indexSync = arcana.indexSync.takeIf { selectedAgent == XAgent.ARCANA },
                     sandbox = arcana.sandbox.takeIf { selectedAgent == XAgent.ARCANA },
@@ -1181,7 +1173,7 @@ internal fun ArcanaSessionsTab(
                         selectedSessionKey = null
                     }
                 },
-                arcana = arcana,
+                arcana = runtimeModel?.let { arcana.copy(model = it) } ?: arcana,
                 pacingProfile = pacingProfile,
                 onArcanaChanged = ::updateArcana,
                 runtimeState = runtimeState,
@@ -1414,6 +1406,7 @@ private fun XHeaderStatus(label: String, tone: Color) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun XArcanaRecipe(
     settings: XArcanaLaunch,
@@ -1422,10 +1415,11 @@ private fun XArcanaRecipe(
     onSettingsChanged: (XArcanaLaunch) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var openFamily by remember { mutableStateOf<ArcanaModelFamily?>(null) }
     val shape = RoundedCornerShape(50)
     val provider = settings.model.pacingProvider
     val serverRange = profile?.ranges?.firstOrNull { it.provider == provider }
-    val override = settings.paceFor(provider)
+    val override = settings.paceOverride
     val minimum = override?.first ?: serverRange?.minSeconds
     val maximum = override?.second ?: serverRange?.maxSeconds
     fun updatePace(minimum: Double, maximum: Double) = onSettingsChanged(
@@ -1446,85 +1440,140 @@ private fun XArcanaRecipe(
                 .innerShadow(shape, Shadow(radius = 9.dp, offset = DpOffset(1.dp, 3.dp), color = Color.Black, alpha = 0.44f))
                 .border(1.dp, Color(0xFFFFD986).copy(alpha = 0.24f), shape)
                 .clip(shape)
-                .clickable(enabled = enabled) { expanded = true }
+                .clickable(enabled = enabled) {
+                    openFamily = settings.model.family
+                    expanded = true
+                }
                 .padding(horizontal = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("${settings.model.compact} · ${settings.mode.label.lowercase()}", color = Color(0xFFF0D486), fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "${settings.model.family.transport} · ${settings.model.label}",
+                    color = Color(0xFFF0D486), fontSize = 10.5.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Text(settings.mode.label, color = muted, fontSize = 8.sp, maxLines = 1)
+            }
             Text("⌄", color = Color(0xFFDCE8EF).copy(alpha = 0.88f), fontSize = 13.sp)
         }
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.width(246.dp).background(Color(0xFF0A0710)),
+            modifier = Modifier.width(268.dp).background(Color(0xFF0A0710)),
         ) {
-            XArcanaModel.entries.forEach { option ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            "${if (option == settings.model) "◆" else "◇"}  ${option.label}",
-                            color = if (option == settings.model) Color(0xFFE2C77E) else Color(0xFFC4B8CF),
-                            fontSize = 11.sp,
-                        )
-                    },
-                    onClick = { onSettingsChanged(settings.copy(model = option)) },
-                    modifier = Modifier.height(38.dp),
-                )
+            ArcanaTransport.entries.forEach { transport ->
+                key(transport) {
+                    if (transport == ArcanaTransport.API) HorizontalDivider(color = Color(0xFF7541A8).copy(alpha = 0.42f))
+                    Text(
+                        transport.name, color = Color(0xFFB68BDA), fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 4.dp),
+                    )
+                    if (transport == ArcanaTransport.RPC) Text(
+                        "ChatGPT", color = muted, fontSize = 9.sp, modifier = Modifier.padding(start = 14.dp, top = 2.dp),
+                    )
+                    if (transport == ArcanaTransport.API) Text(
+                        "Thinking effort", color = muted, fontSize = 9.sp, modifier = Modifier.padding(start = 14.dp, top = 2.dp),
+                    )
+                    ArcanaModelOption.byFamily.forEach { (family, choices) ->
+                        if (family.transport == transport) key(family) {
+                            val selected = settings.model.family == family
+                            val showEfforts = openFamily == family && choices.size > 1
+                            DropdownMenuItem(
+                                text = {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(family.label, color = if (selected) Color(0xFFE2C77E) else Color(0xFFC4B8CF), fontSize = 11.sp)
+                                        Text(
+                                            if (selected) settings.model.effortLabel ?: "◆" else if (showEfforts) "⌃" else if (choices.size > 1) "⌄" else "◇",
+                                            color = muted, fontSize = 9.sp,
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    if (choices.size == 1) onSettingsChanged(settings.copy(model = choices.single()))
+                                    else openFamily = if (showEfforts) null else family
+                                },
+                                modifier = Modifier.height(30.dp),
+                            )
+                            if (showEfforts) FlowRow(
+                                Modifier.fillMaxWidth().selectableGroup().padding(start = 14.dp, end = 14.dp, bottom = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                choices.forEach { option ->
+                                    key(option.wire) {
+                                        val checked = option == settings.model
+                                        val tone = if (checked) Color(0xFFF0D486) else muted
+                                        Text(
+                                            option.effortLabel.orEmpty(), color = tone, fontSize = 9.sp,
+                                            modifier = Modifier.clip(shape)
+                                                .background(tone.copy(alpha = if (checked) 0.18f else 0.07f))
+                                                .selectable(checked, role = Role.RadioButton) { onSettingsChanged(settings.copy(model = option)) }
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             HorizontalDivider(color = Color(0xFF7541A8).copy(alpha = 0.42f))
-            DropdownMenuItem(
-                text = {
-                    Column {
-                        Text("◆  ${if (settings.noPace) "Provider pacing off" else "Provider pacing on"}", color = Color(0xFFD9C986), fontSize = 11.sp)
-                        Text(if (settings.noPace) "fastest · higher throttle risk" else "provider-safe default", color = muted, fontSize = 8.sp)
-                    }
-                },
-                onClick = { onSettingsChanged(settings.copy(noPace = !settings.noPace)) },
-                modifier = Modifier.height(48.dp),
-            )
-            if (serverRange == null || minimum == null || maximum == null) {
+            if (provider != null) {
                 DropdownMenuItem(
                     text = {
                         Column {
-                            Text("◇  Provider pace unavailable", color = muted, fontSize = 10.sp)
-                            Text("Waiting for the live server_py profile", color = muted.copy(alpha = 0.68f), fontSize = 8.sp)
+                            Text("◆  ${if (settings.noPace) "Provider pacing off" else "Provider pacing on"}", color = Color(0xFFD9C986), fontSize = 11.sp)
+                            Text(if (settings.noPace) "fastest · higher throttle risk" else "provider-safe default", color = muted, fontSize = 8.sp)
                         }
                     },
-                    onClick = {},
-                    enabled = false,
+                    onClick = { onSettingsChanged(settings.copy(noPace = !settings.noPace)) },
                     modifier = Modifier.height(48.dp),
                 )
-            } else {
-                Text(
-                    "${provider} default  ${serverRange.minSeconds.xPaceDuration()}–${serverRange.maxSeconds.xPaceDuration()}${if (override == null) "" else "  ·  next run override"}",
-                    color = muted,
-                    fontSize = 8.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                )
-                XPaceAdjust(
-                    "minimum",
-                    minimum,
-                    enabled && !settings.noPace,
-                    onDecrease = { updatePace((minimum - 30).coerceAtLeast(1.0).coerceAtMost(maximum), maximum) },
-                    onIncrease = { updatePace((minimum + 30).coerceAtMost(maximum), maximum) },
-                )
-                XPaceAdjust(
-                    "maximum",
-                    maximum,
-                    enabled && !settings.noPace,
-                    onDecrease = { updatePace(minimum, (maximum - 30).coerceAtLeast(minimum)) },
-                    onIncrease = { updatePace(minimum, maximum + 30) },
-                )
-                if (override != null) Text(
-                    "↺  restore server default",
-                    color = muted,
-                    fontSize = 9.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = enabled) { onSettingsChanged(settings.copy(paceProvider = null, paceMinSeconds = null, paceMaxSeconds = null)) }
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                )
+                if (serverRange == null || minimum == null || maximum == null) {
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("◇  Provider pace unavailable", color = muted, fontSize = 10.sp)
+                                Text("Waiting for the live server_py profile", color = muted.copy(alpha = 0.68f), fontSize = 8.sp)
+                            }
+                        },
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier.height(48.dp),
+                    )
+                } else {
+                    Text(
+                        "${provider} default  ${serverRange.minSeconds.xPaceDuration()}–${serverRange.maxSeconds.xPaceDuration()}${if (override == null) "" else "  ·  next run override"}",
+                        color = muted,
+                        fontSize = 8.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                    XPaceAdjust(
+                        "minimum",
+                        minimum,
+                        enabled && !settings.noPace,
+                        onDecrease = { updatePace((minimum - 30).coerceAtLeast(1.0).coerceAtMost(maximum), maximum) },
+                        onIncrease = { updatePace((minimum + 30).coerceAtMost(maximum), maximum) },
+                    )
+                    XPaceAdjust(
+                        "maximum",
+                        maximum,
+                        enabled && !settings.noPace,
+                        onDecrease = { updatePace(minimum, (maximum - 30).coerceAtLeast(minimum)) },
+                        onIncrease = { updatePace(minimum, maximum + 30) },
+                    )
+                    if (override != null) Text(
+                        "↺  restore server default",
+                        color = muted,
+                        fontSize = 9.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = enabled) { onSettingsChanged(settings.copy(paceProvider = null, paceMinSeconds = null, paceMaxSeconds = null)) }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
             }
             DropdownMenuItem(
                 text = {
@@ -1570,7 +1619,7 @@ private fun XArcanaRecipe(
                             color = if (settings.debugTelemetry) Color(0xFFB68BDA) else Color(0xFFC4B8CF),
                             fontSize = 11.sp,
                         )
-                        Text("raw RPC · packet trace · JSON repair", color = muted, fontSize = 8.sp)
+                        Text("provider requests · JSON repair", color = muted, fontSize = 8.sp)
                     }
                 },
                 onClick = { onSettingsChanged(settings.copy(debugTelemetry = !settings.debugTelemetry)) },
