@@ -241,7 +241,7 @@ fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (
         require(adopted.matches(Regex("[0-9a-f]{40}")))
         val receipt = logs.resolve("arcana-revisions/$adopted/stable.json")
         if (receipt.isFile) return@withRuntimeLock log("✓", "Arcana $adopted already validated")
-        val checkout = Files.createTempDirectory("arcana-adopt-").toFile()
+        val checkout = Files.createTempDirectory(home.resolve("Desktop/py").toPath(), "arcana-adopt-").toFile()
         val target = checkout.path.shellQuote()
         try {
             qRun("git -C $qArcanaCheckout worktree add --detach $target $adopted")
