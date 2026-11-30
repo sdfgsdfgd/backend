@@ -216,7 +216,7 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
                 return webhookSelfTestMutex.withLock {
                     val checkExit = if (headSha == null) 0 else run(serverPyHeadCmd(headSha, wait = false))
                     if (checkExit != 0) {
-                        rawError = "server_py checkout changed before selftest"
+                        rawError = stderrLines.lastOrNull { it.startsWith("server_py HEAD mismatch:") } ?: "server_py checkout changed before selftest"
                         checkExit
                     } else {
                         run(selfTestCmd)
@@ -230,7 +230,7 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
             val sha = headSha
             val waitExit = run(serverPyHeadCmd(sha, wait = true))
             if (waitExit != 0) {
-                rawError = "server_py checkout did not reach requested head"
+                rawError = stderrLines.lastOrNull { it.startsWith("server_py HEAD superseded:") } ?: "server_py checkout did not reach requested head"
                 waitExit
             } else {
                 recordSelfTestWorkflowStatus(
@@ -268,7 +268,11 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
         respondText(
             text = """{"ok":false,"raw_error":"$rawError","exit_code":$exit$headShaField,"stderr":"$stderrBody","stdout":"$stdoutPreview"}""",
             contentType = ContentType.Application.Json,
-            status = if (rawError == "server_py checkout did not reach requested head") HttpStatusCode.GatewayTimeout else HttpStatusCode.InternalServerError,
+            status = when {
+                rawError.startsWith("server_py HEAD superseded:") || rawError.startsWith("server_py HEAD mismatch:") -> HttpStatusCode.Conflict
+                exit == 124 -> HttpStatusCode.GatewayTimeout
+                else -> HttpStatusCode.InternalServerError
+            },
         )
         return
     }
@@ -464,7 +468,18 @@ private fun List<String>.coveragePct(): Double? = asReversed()
     .firstNotNullOfOrNull { it.trim().removeSuffix("%").toDoubleOrNull()?.takeIf { pct -> pct in 0.0..100.0 } }
 
 private fun serverPyHeadCmd(headSha: String, wait: Boolean): String =
-    if (wait)
-        """timeout $LIVE_SELFTEST_REVISION_WAIT_SECONDS bash -c 'cd $SERVER_PY_REPO_DIR && until [ "${'$'}(git rev-parse HEAD 2>/dev/null)" = "$headSha" ]; do echo "waiting for server_py HEAD $headSha (current=${'$'}(git rev-parse HEAD 2>/dev/null || echo unknown))" >&2; sleep 3; done; echo "server_py HEAD ready: $headSha" >&2'"""
-    else
+    if (wait) {
+        """timeout $LIVE_SELFTEST_REVISION_WAIT_SECONDS bash -c '
+            cd $SERVER_PY_REPO_DIR || exit 1
+            while current=$(git rev-parse HEAD); do
+                if [ "${'$'}current" = "$headSha" ]; then exit 0; fi
+                if git merge-base --is-ancestor "$headSha" "${'$'}current" 2>/dev/null; then
+                    echo "server_py HEAD superseded: expected=$headSha current=${'$'}current" >&2
+                    exit 2
+                fi
+                echo "waiting for server_py HEAD $headSha (current=${'$'}current)" >&2
+                sleep 3
+            done
+            exit 1'""".trimIndent()
+    } else
         """cd $SERVER_PY_REPO_DIR && current=${'$'}(git rev-parse HEAD) && [ "${'$'}current" = "$headSha" ] || { echo "server_py HEAD mismatch: expected $headSha current=${'$'}current" >&2; exit 1; }"""

@@ -39,7 +39,6 @@ subprojects {
     repositories {
         google()
         mavenCentral()
-        maven { url = uri("https://maven.pkg.jetbrains.space/kotlin/p/kotlin/kotlin-js-wrappers") }
         maven { url = uri("https://jitpack.io") }
     }
 
