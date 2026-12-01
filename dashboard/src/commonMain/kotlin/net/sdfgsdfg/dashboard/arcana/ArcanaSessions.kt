@@ -148,6 +148,7 @@ import net.sdfgsdfg.data.model.OpsPacingProfileDto
 import net.sdfgsdfg.data.model.OpsRepositoryDto
 import net.sdfgsdfg.data.model.OpsSessionActionDto
 import net.sdfgsdfg.data.model.OpsSessionChannelDto
+import net.sdfgsdfg.data.model.OpsSessionCauseDto
 import net.sdfgsdfg.data.model.OpsSessionCommandDto
 import net.sdfgsdfg.data.model.OpsSessionEventDto
 import net.sdfgsdfg.data.model.OpsSessionEventKindDto
@@ -363,9 +364,11 @@ private fun OpsSessionSummaryDto.withEvent(event: OpsSessionEventDto): OpsSessio
     val nextDetail = if (next?.isActiveRuntime == true) "live" else "retained"
     val nextChangesKnown = event.structured?.payload?.boolean("changes_known") ?: changesKnown
     val nextHasChanges = event.structured?.payload?.boolean("has_changes") ?: hasChanges
+    val nextCause = if (next?.isActiveRuntime == true) null else event.cause ?: cause
+    val nextCheckpoint = event.checkpointRound ?: checkpointRound
     if (
         nextSessionId == sessionId && next == state && nextDetail == detail &&
-        nextChangesKnown == changesKnown && nextHasChanges == hasChanges
+        nextChangesKnown == changesKnown && nextHasChanges == hasChanges && nextCause == cause && nextCheckpoint == checkpointRound
     ) return this
     return copy(
         sessionId = nextSessionId,
@@ -374,6 +377,8 @@ private fun OpsSessionSummaryDto.withEvent(event: OpsSessionEventDto): OpsSessio
         detail = nextDetail,
         changesKnown = nextChangesKnown,
         hasChanges = nextHasChanges,
+        cause = nextCause,
+        checkpointRound = nextCheckpoint,
     )
 }
 
@@ -383,6 +388,9 @@ private data class XRuntimeView(
     val runtimeState: OpsSessionStateDto? = null,
     val replayGap: OpsSessionEventDto? = null,
     val exitCode: Int? = null,
+    val cause: OpsSessionCauseDto? = null,
+    val checkpointRound: Int? = null,
+    val resumable: Boolean = false,
 ) {
     companion object { val Empty = XRuntimeView() }
 }
@@ -401,6 +409,10 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
         runtimeEvents.lastOrNull { it.state?.isActiveRuntime == false }?.sequence ?: 0,
     )
     val runtimeStateEvent = runtimeEvents.lastOrNull { it.state != null }
+    val terminal = runtimeEvents.lastOrNull {
+        it.state?.isActiveRuntime == false && (it.kind == OpsSessionEventKindDto.LIFECYCLE ||
+            it.kind == OpsSessionEventKindDto.ERROR || it.structured?.type == "session_state")
+    }
     return XRuntimeView(
         sessionState = sessionStateEvent?.structured?.payload,
         pendingInput = runtimeEvents.lastOrNull { it.structured?.type == "input_request" }
@@ -420,6 +432,9 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
         runtimeState = runtimeStateEvent?.state,
         replayGap = runtimeEvents.lastOrNull { it.xReplayGap },
         exitCode = runtimeStateEvent?.exitCode,
+        cause = terminal?.cause.takeIf { runtimeStateEvent?.state?.isActiveRuntime == false },
+        checkpointRound = terminal?.checkpointRound,
+        resumable = terminal?.resumable == true,
     )
 }
 
@@ -540,12 +555,14 @@ internal fun ArcanaSessionsTab(
     val awaitingAcceptance = sessionState?.field("status") == "awaiting_acceptance" && pendingInput?.kind == "objective_acceptance"
     val runtimeState = runtimeView.runtimeState
     val live = runtimeState?.isActiveRuntime == true && sessionState?.field("status") != "concluded"
+    val canResume = !live && runtimeView.resumable && activeSessionId != null &&
+        runtimeState in setOf(OpsSessionStateDto.INTERRUPTED, OpsSessionStateDto.FAILED, OpsSessionStateDto.STOPPED)
     val activeSessions = globalSessions.filter { it.runtimeId != null && it.state?.isActiveRuntime == true }
     val connected = socketState.status == OpsSocketStatus.CONNECTED
     val composerNotice = when {
         !connected -> XSyncUiState(
             if (socketState.status == OpsSocketStatus.DISCONNECTED) XSyncStage.ERROR else XSyncStage.INITIALIZING,
-            message = "Reconnecting… Your draft is kept. Retry to reconnect now.",
+            message = "Connection lost · reconnecting. Your draft is kept.",
         )
         phase == XPhase.WORKSPACE && (workspaceId == null || workspaceStatus.stage != XSyncStage.SYNCHRONIZED) ->
             workspaceStatus.copy(message = if (workspaceStatus.stage == XSyncStage.ERROR) "Workspace unavailable. Your draft is kept."
@@ -566,12 +583,13 @@ internal fun ArcanaSessionsTab(
             val sandboxed = sessionState?.boolean("sandboxed") == true
             val changesKnown = sessionState?.boolean("changes_known") == true
             val canAccept = !sandboxed || changesKnown
-            val enabled = live && when {
+            val enabled = canResume || live && when {
                 choices.isNotEmpty() -> !recoverySubmitted
                 pendingInput != null -> (pendingInput.allowEmpty && (!awaitingAcceptance || canAccept)) || query.text.isNotBlank()
                 else -> query.text.isNotBlank()
             }
-            val action = if (awaitingAcceptance) when {
+            val action = if (canResume) runtimeView.checkpointRound?.takeIf { it > 0 }?.let { "Resume from round $it" } ?: "Resume"
+            else if (awaitingAcceptance) when {
                 query.text.isNotBlank() -> "Continue"
                 sandboxed && !changesKnown -> "Checking…"
                 sandboxed && sessionState.boolean("has_changes") == true -> "Apply & Quit"
@@ -579,6 +597,7 @@ internal fun ArcanaSessionsTab(
             } else null
             XInputUi(
                 pendingInput?.prompt?.takeIf(String::isNotBlank) ?: when {
+                    runtimeView.cause != null -> runtimeView.cause.xCauseSummary()
                     runtimeState == OpsSessionStateDto.INTERRUPTED ->
                         "Session interrupted · Esc returns to sessions"
                     sessionState?.field("status") == "concluded" || runtimeState in setOf(OpsSessionStateDto.EXITED, OpsSessionStateDto.FAILED, OpsSessionStateDto.STOPPED) ->
@@ -595,7 +614,7 @@ internal fun ArcanaSessionsTab(
         }
     }.let { input ->
         input.copy(
-            action = if (canRetry) "Retry" else input.action,
+            action = if (!connected) "Reconnect" else if (canRetry) "Retry" else input.action,
             actionColor = if (canRetry) Color(0xFF856321) else input.actionColor,
             enabled = if (input.choices.isNotEmpty()) input.enabled else canRetry || (input.enabled && composerNotice == null),
             notice = composerNotice,
@@ -625,6 +644,7 @@ internal fun ArcanaSessionsTab(
             ).joinToString(" · ")
             sessionState?.field("recovery") == "claimed_inflight" -> "Reclaimed persisted in-flight result"
             sessionState?.field("recovery") == "last_checkpoint" -> "Recovered from last committed checkpoint"
+            runtimeView.cause != null -> runtimeView.cause.xCauseSummary()
             awaitingAcceptance -> "Awaiting objective acceptance"
             pendingInput != null -> pendingInput.prompt.takeIf(String::isNotBlank) ?: "Awaiting ${pendingInput.kind.replace('_', ' ')}"
             runtimeState != null -> listOfNotNull(
@@ -852,8 +872,8 @@ internal fun ArcanaSessionsTab(
         }
     }
 
-    LaunchedEffect(pendingStart, startRetry, socketState.status, workspaceStatus.stage) {
-        val command = pendingStart ?: return@LaunchedEffect
+    LaunchedEffect(pendingStart, startRetry, socketState.status, workspaceStatus.stage, workspaceId) {
+        val command = pendingStart?.copy(workspaceId = workspaceId) ?: return@LaunchedEffect
         if (!connected || workspaceStatus.stage != XSyncStage.SYNCHRONIZED) return@LaunchedEffect
         composerError = null
         when (deliver(command, onAttempt = { attempt ->
@@ -904,7 +924,8 @@ internal fun ArcanaSessionsTab(
             }
             if (event.kind == OpsSessionEventKindDto.ERROR && event.requestId in setOf(sessionListRequestId, startRequestId)) {
                 val repo = currentSelectedRepo
-                if (event.text?.contains("Select and synchronize a repository first") == true &&
+                if ((event.text?.contains("Select and synchronize a repository first") == true ||
+                        event.text == "Workspace selection is stale") &&
                     repo != null && !workspaceRebindAttempted
                 ) {
                     workspaceRebindAttempted = true
@@ -1053,6 +1074,16 @@ internal fun ArcanaSessionsTab(
             }
             XPhase.SESSION -> runtimeId?.let { runtime ->
                 if (!inputUi.enabled) return
+                if (canResume && choice == null) {
+                    val id = activeSessionId ?: return
+                    phase = XPhase.WORKSPACE
+                    workspaceRebindAttempted = false
+                    resume(OpsSessionSummaryDto(
+                        sessionId = id, agent = selectedAgent.wire, title = selectedRepo?.name ?: "session",
+                        updatedAtMs = Clock.System.now().toEpochMilliseconds(), repositoryId = selectedRepoId,
+                    ))
+                    return
+                }
                 if (choice != null && (recoverySubmitted || inputUi.choices.none { it.value == choice })) return
                 if (choice == null && inputUi.choices.isNotEmpty()) return
                 if (!sendSessionCommand(
@@ -2369,7 +2400,7 @@ private fun XSessionCard(
             )
             Text(
                 listOfNotNull(
-                    session.state?.xLabel(),
+                    session.cause?.xCauseSummary() ?: session.state?.xLabel(),
                     "changes ready".takeIf { session.changesKnown && session.hasChanges },
                     session.detail?.takeIf { it.isNotBlank() && it != "live" },
                     session.updatedAtMs.xSessionTime(),
@@ -2648,6 +2679,10 @@ private fun XSessionEvent(
         return
     }
     val event = rendered.event
+    event.cause?.takeIf { event.state?.isActiveRuntime == false }?.let {
+        XSessionCauseCard(it, modifier)
+        return
+    }
     val structured = event.structured
     if (structured != null) {
         if (structured.type == "phase") {
@@ -3561,6 +3596,7 @@ private fun List<OpsSessionEventDto>.xTranscriptProjection(
     val codexDeltas = mutableMapOf<String, StringBuilder>()
     val codexDeltaRevisions = mutableMapOf<String, Any>()
     val failures = mutableSetOf<String>()
+    val terminalItems = mutableMapOf<String, Int>()
     var pendingCodexInput: String? = null
     val codexHasStructuredText = any { event ->
         event.structured?.takeIf { it.phase == "codex" }?.type in setOf("item/agentMessage/delta", "item/commandExecution/outputDelta")
@@ -3604,6 +3640,17 @@ private fun List<OpsSessionEventDto>.xTranscriptProjection(
         val failureIdentity = event.agent
             ?.takeIf { it == OpsAgentDto.ARCANA || it == OpsAgentDto.CODEX }
             ?.let { "${it.name}:${event.runtimeId ?: "-"}" }
+        if (failureIdentity != null && event.cause != null && event.state?.isActiveRuntime == false && (
+                event.kind == OpsSessionEventKindDto.ERROR || event.kind == OpsSessionEventKindDto.LIFECYCLE ||
+                    structured?.type == "session_state"
+                )) {
+            val row = XRenderedEvent(event, key = "session-cause:$failureIdentity")
+            terminalItems[failureIdentity]?.let { rendered[it] = row } ?: run {
+                terminalItems[failureIdentity] = rendered.size
+                rendered += row
+            }
+            continue
+        }
         if (structured == null && event.kind == OpsSessionEventKindDto.ERROR && event.state == OpsSessionStateDto.FAILED &&
             !event.text.isNullOrBlank() && failureIdentity != null
         ) {

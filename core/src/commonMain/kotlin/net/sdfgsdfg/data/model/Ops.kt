@@ -202,6 +202,26 @@ data class OpsSessionEventDto(
     val pacing: OpsPacingProfileDto? = null,
     val replay: Boolean = false,
     @SerialName("exit_code") val exitCode: Int? = null,
+    val cause: OpsSessionCauseDto? = null,
+    @SerialName("checkpoint_round") val checkpointRound: Int? = null,
+    val resumable: Boolean = false,
+)
+
+@Serializable
+data class OpsSessionCauseDto(
+    val source: String,
+    val code: String,
+    val signal: String? = null,
+    val trigger: String? = null,
+    val phase: String? = null,
+    val round: Int? = null,
+    @SerialName("elapsed_ms") val elapsedMs: Long? = null,
+    @SerialName("exit_code") val exitCode: Int? = null,
+    @SerialName("http_status") val httpStatus: Int? = null,
+    @SerialName("request_id") val requestId: String? = null,
+    val retryable: Boolean? = null,
+    val detail: String? = null,
+    @SerialName("deployment_revision") val deploymentRevision: String? = null,
 )
 
 @Serializable
@@ -313,6 +333,8 @@ data class OpsSessionSummaryDto(
     val detail: String? = null,
     @SerialName("changes_known") val changesKnown: Boolean = false,
     @SerialName("has_changes") val hasChanges: Boolean = false,
+    val cause: OpsSessionCauseDto? = null,
+    @SerialName("checkpoint_round") val checkpointRound: Int? = null,
 )
 
 @Serializable

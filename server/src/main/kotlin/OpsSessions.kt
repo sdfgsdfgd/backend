@@ -34,6 +34,7 @@ import net.sdfgsdfg.data.model.OpsArcanaModeDto
 import net.sdfgsdfg.data.model.ArcanaModelOption
 import net.sdfgsdfg.data.model.OpsPacingProfileDto
 import net.sdfgsdfg.data.model.OpsSessionActionDto
+import net.sdfgsdfg.data.model.OpsSessionCauseDto
 import net.sdfgsdfg.data.model.OpsSessionChannelDto
 import net.sdfgsdfg.data.model.OpsSessionCommandDto
 import net.sdfgsdfg.data.model.OpsSessionEventDto
@@ -78,6 +79,7 @@ internal class OpsSessionService(
     adapters: Map<OpsAgentDto, OpsAgentAdapter>? = null,
     private val pacing: suspend () -> OpsPacingProfileDto = { error("Provider pacing is unavailable") },
     private val terminalReplayGraceMs: Long = terminalRuntimeReplayGraceMs,
+    private val receipts: OpsRuntimeReceipts = OpsRuntimeReceipts(),
 ) : OpsSessionCommandHandler, AutoCloseable {
     private inner class Runtime(
         val id: String,
@@ -103,6 +105,10 @@ internal class OpsSessionService(
         @Volatile var process: OpsAgentProcess? = null
         @Volatile var changesKnown = false
         @Volatile var hasChanges = false
+        @Volatile private var stopTrigger: String? = null
+        @Volatile private var endCause: OpsSessionCauseDto? = null
+        @Volatile private var checkpointRound: Int? = null
+        private var lastOperation: OpsSessionCauseDto? = null
         private val processReady = CompletableDeferred<OpsAgentProcess>()
         val requestId get() = request.requestId
 
@@ -123,9 +129,16 @@ internal class OpsSessionService(
             text: String? = null,
             exitCode: Int? = null,
         ) {
-            if (!nativeSessionId.isNullOrBlank()) sessionId = nativeSessionId
-            if (state !in setOf(OpsSessionStateDto.INTERRUPTED, OpsSessionStateDto.STOPPED) && (state != OpsSessionStateDto.CONCLUDED || next == OpsSessionStateDto.FAILED)) state = next
-            record(OpsSessionEventKindDto.LIFECYCLE, OpsSessionChannelDto.SYSTEM, text, exitCode)
+            record(OpsSessionEventKindDto.LIFECYCLE, OpsSessionChannelDto.SYSTEM, text, exitCode) {
+                if (!nativeSessionId.isNullOrBlank() && (agent != OpsAgentDto.ARCANA || sessionId == null)) sessionId = nativeSessionId
+                if (exitCode != null && (endCause != null || exitCode != 0 || stopTrigger != null)) {
+                    val cause = endCause ?: OpsSessionCauseDto("process", "exit")
+                    endCause = completeCause(cause.copy(exitCode = cause.exitCode ?: exitCode))
+                }
+                if (!(endCause != null && (next.isActiveRuntime || next == OpsSessionStateDto.EXITED)) &&
+                    state !in setOf(OpsSessionStateDto.INTERRUPTED, OpsSessionStateDto.STOPPED) &&
+                    (state != OpsSessionStateDto.CONCLUDED || next == OpsSessionStateDto.FAILED)) state = next
+            }
             scheduleReplayExpiry()
         }
 
@@ -135,19 +148,32 @@ internal class OpsSessionService(
         }
 
         suspend fun structured(event: OpsStructuredEventDto) {
-            if (event.type == "session_state") {
-                event.payload.text("session_id")?.let { sessionId = it }
-                event.payload.boolean("changes_known")?.let { changesKnown = it }
-                event.payload.boolean("has_changes")?.let { hasChanges = it }
-                state = arcanaSessionState(event.payload.text("status"), active = true)
+            record(OpsSessionEventKindDto.STRUCTURED, OpsSessionChannelDto.SYSTEM, null, structured = event) {
+                if (event.type == "session_state") {
+                    event.payload.text("session_id")?.let { sessionId = it }
+                    event.payload.boolean("changes_known")?.let { changesKnown = it }
+                    event.payload.boolean("has_changes")?.let { hasChanges = it }
+                    event.payload["checkpoint_round"]?.jsonPrimitive?.longOrNull?.toInt()?.let { checkpointRound = it }
+                    val next = arcanaSessionState(event.payload.text("status"), active = true)
+                    if (!(endCause != null && next.isActiveRuntime)) state = next
+                    event.payload.sessionCause()?.let { endCause = completeCause(it) }
+                }
+                if (event.startsOperation()) {
+                    val fields = event.payload["fields"] as? JsonObject
+                    lastOperation = OpsSessionCauseDto(
+                        "arcana", "last_operation", phase = event.phase,
+                        round = fields?.get("round")?.jsonPrimitive?.longOrNull?.toInt() ?: event.round,
+                    )
+                }
             }
-            record(OpsSessionEventKindDto.STRUCTURED, OpsSessionChannelDto.SYSTEM, null, structured = event)
             scheduleReplayExpiry()
         }
 
         suspend fun fail(text: String) {
-            state = OpsSessionStateDto.FAILED
-            record(OpsSessionEventKindDto.ERROR, OpsSessionChannelDto.STDERR, text)
+            record(OpsSessionEventKindDto.ERROR, OpsSessionChannelDto.STDERR, text) {
+                state = OpsSessionStateDto.FAILED
+                endCause = OpsSessionCauseDto("backend", "launch_failed", phase = "startup", detail = text)
+            }
             scheduleReplayExpiry()
         }
 
@@ -158,12 +184,29 @@ internal class OpsSessionService(
         }
 
         suspend fun interrupt() = commandLock.withLock {
-            target().interrupt()
+            val process = target()
+            stopTrigger = "user_interrupt"
+            process.interrupt()
         }
 
         suspend fun stop() = commandLock.withLock {
-            target().stop()
+            val process = target()
+            stopTrigger = "user_stop"
+            process.stop()
         }
+
+        suspend fun shutdown() {
+            if (stopTrigger == null) stopTrigger = "backend_shutdown"
+            process?.stop()
+        }
+
+        private fun completeCause(cause: OpsSessionCauseDto): OpsSessionCauseDto = receipts.withDeploy(
+            cause.copy(
+                trigger = cause.trigger ?: stopTrigger.takeIf { cause.source == "process" },
+                phase = cause.phase ?: lastOperation?.phase,
+                round = cause.round ?: lastOperation?.round,
+            ), System.currentTimeMillis(),
+        )
 
         suspend fun replay(after: Long, target: suspend (OpsSessionEventDto) -> Unit) = eventLock.withLock {
             val first = ledger.firstOrNull()?.sequence ?: sequence + 1
@@ -199,6 +242,8 @@ internal class OpsSessionService(
             detail = if (state.isActiveRuntime) "live" else "retained",
             changesKnown = changesKnown,
             hasChanges = hasChanges,
+            cause = endCause,
+            checkpointRound = checkpointRound,
         )
 
         private fun scheduleReplayExpiry() {
@@ -219,8 +264,19 @@ internal class OpsSessionService(
             text: String?,
             exitCode: Int? = null,
             structured: OpsStructuredEventDto? = null,
+            update: () -> Unit = {},
         ) = eventLock.withLock {
+            update()
             updatedAtMs = System.currentTimeMillis()
+            val cause = when (kind) {
+                OpsSessionEventKindDto.STRUCTURED -> when (structured?.type) {
+                    "telemetry" -> (structured.payload["fields"] as? JsonObject)?.sessionCause()?.let(::completeCause)
+                    "session_state" -> endCause
+                    else -> null
+                }
+                OpsSessionEventKindDto.LIFECYCLE, OpsSessionEventKindDto.ERROR -> endCause
+                else -> null
+            }
             val event = OpsSessionEventDto(
                 requestId = requestId,
                 kind = kind,
@@ -235,7 +291,14 @@ internal class OpsSessionService(
                 text = text,
                 structured = structured,
                 exitCode = exitCode,
+                cause = cause,
+                checkpointRound = checkpointRound,
+                resumable = sessionId != null && request.arcanaMode != OpsArcanaModeDto.GENERAL,
             )
+            if (kind in setOf(OpsSessionEventKindDto.LIFECYCLE, OpsSessionEventKindDto.ERROR) ||
+                structured?.type == "session_state" || structured?.startsOperation() == true) {
+                receipts.save(viewerId, workspace, event.copy(cause = if (state.isActiveRuntime) lastOperation else cause ?: endCause))
+            }
             ledger.addLast(event)
             while (ledger.size > sessionReplayLimit) ledger.removeFirst()
             emit(event)
@@ -259,7 +322,7 @@ internal class OpsSessionService(
                 OpsSessionActionDto.LIST_SESSIONS -> if (command.workspaceId == null) listActive(principal, command, emit) else list(principal, command, emit)
                 OpsSessionActionDto.CREATE_SESSION -> start(principal, command, emit, resume = false)
                 OpsSessionActionDto.RESUME_SESSION -> start(principal, command, emit, resume = true)
-                OpsSessionActionDto.ATTACH_SESSION -> runtime(principal, command).replay(command.afterSequence ?: 0, emit)
+                OpsSessionActionDto.ATTACH_SESSION -> attach(principal, command, emit)
                 OpsSessionActionDto.INPUT -> {
                     val text = command.text ?: error("Session input is missing")
                     require(text.length <= sessionInputLimit) { "Session input exceeds $sessionInputLimit characters" }
@@ -284,12 +347,39 @@ internal class OpsSessionService(
         runCatching {
             runBlocking {
                 withTimeout(40_000) {
-                    runtimes.values.mapNotNull { it.process }.map { launch { runCatching { it.stop() } } }.joinAll()
+                    runtimes.values.map { launch { runCatching { it.shutdown() } } }.joinAll()
                 }
             }
         }
         scope.cancel()
         runtimes.clear()
+    }
+
+    private suspend fun attach(principal: OpsSocketPrincipal, command: OpsSessionCommandDto, emit: suspend (OpsSessionEventDto) -> Unit) {
+        val owner = principal.viewer.userId
+        val after = command.afterSequence ?: 0
+        val live = command.runtimeId?.let(runtimes::get)?.takeIf { it.viewerId == owner }
+        if (live != null) {
+            live.replay(after, emit)
+            return
+        }
+        val (saved, root) = receipts.find(command.runtimeId, owner) ?: run {
+            emit(command.error("Session runtime is not available").copy(
+                state = OpsSessionStateDto.INTERRUPTED, cause = OpsSessionCauseDto("backend", "runtime_lost"),
+            ))
+            return
+        }
+        val checkpoint = saved.agent?.takeIf { saved.resumable }?.let { agent ->
+            runCatching { adapter(agent).list(root).firstOrNull { it.sessionId == saved.sessionId } }.getOrNull()
+        }
+        emit(saved.copy(
+            requestId = command.requestId,
+            kind = OpsSessionEventKindDto.LIFECYCLE,
+            sequence = maxOf(after, saved.sequence ?: 0).coerceAtMost(Long.MAX_VALUE - 1) + 1,
+            cause = saved.cause.withCheckpoint(checkpoint?.cause.takeIf { checkpoint?.runtimeId == saved.runtimeId }),
+            resumable = checkpoint != null,
+            checkpointRound = checkpoint?.checkpointRound,
+        ))
     }
 
     private suspend fun list(
@@ -298,7 +388,19 @@ internal class OpsSessionService(
         emit: suspend (OpsSessionEventDto) -> Unit,
     ) {
         val (selected, agent) = workspace(principal, command)
-        val persisted = adapter(agent).list(File(selected.getPath())).map { it.dto(agent, selected) }
+        val root = File(selected.getPath()).canonicalFile
+        val lastRuns = receipts.history(principal.viewer.userId, root).filter { it.agent == agent && it.sessionId != null }
+            .distinctBy { it.sessionId }.associateBy { it.sessionId }
+        val persisted = adapter(agent).list(root).map { session ->
+            val summary = session.dto(agent, selected)
+            val saved = lastRuns[summary.sessionId]
+            if (saved?.cause == null || (session.runtimeId != null && session.runtimeId != saved.runtimeId) ||
+                (session.runtimeId == null && (saved.timestampMs ?: 0) / 1000 < summary.updatedAtMs / 1000)) summary else summary.copy(
+                state = saved.state ?: summary.state,
+                cause = saved.cause.withCheckpoint(summary.cause),
+                checkpointRound = summary.checkpointRound ?: saved.checkpointRound,
+            )
+        }
         val live = runtimes.values
             .filter {
                 it.viewerId == principal.viewer.userId && it.workspaceId == command.workspaceId &&
@@ -379,7 +481,7 @@ internal class OpsSessionService(
                         workspace, nativeSessionId, initialInput, command.model, command.noPace,
                         command.paceMinSeconds, command.paceMaxSeconds,
                         command.auto == true, command.indexSync == true, command.arcanaMode ?: OpsArcanaModeDto.WORKSPACE,
-                        command.sandbox != false,
+                        command.sandbox != false, runtime.id,
                     ),
                     runtime::stream,
                     runtime::structured,
@@ -420,11 +522,15 @@ internal data class OpsNativeSession(
     val state: OpsSessionStateDto = OpsSessionStateDto.ONGOING,
     val changesKnown: Boolean = false,
     val hasChanges: Boolean = false,
+    val cause: OpsSessionCauseDto? = null,
+    val checkpointRound: Int? = null,
+    val runtimeId: String? = null,
 ) {
     fun dto(agent: OpsAgentDto, workspace: WorkspaceTracker.WorkspaceInfo) = OpsSessionSummaryDto(
         sessionId, agent, title, updatedAtMs, state = state, detail = detail,
         workspaceId = workspace.workspaceId, repositoryId = workspace.repositoryId, workspaceName = workspace.name,
         changesKnown = changesKnown, hasChanges = hasChanges,
+        cause = cause, checkpointRound = checkpointRound,
     )
 }
 
@@ -440,6 +546,7 @@ internal data class OpsAgentLaunch(
     val indexSync: Boolean,
     val mode: OpsArcanaModeDto,
     val sandbox: Boolean = true,
+    val runtimeId: String? = null,
 )
 
 internal interface OpsAgentProcess {
@@ -487,6 +594,9 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
                 state = arcanaSessionState(value.text("status"), active = false),
                 changesKnown = value.boolean("changes_known") == true,
                 hasChanges = value.boolean("has_changes") == true,
+                cause = value.sessionCause(),
+                checkpointRound = value["checkpoint_round"]?.jsonPrimitive?.longOrNull?.toInt(),
+                runtimeId = value.text("runtime_id"),
             )
         }
     }
@@ -529,6 +639,7 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
             .apply {
                 environment()["PYTHONUNBUFFERED"] = "1"
                 environment()["ARCANA_EVENT_TOKEN"] = eventToken
+                request.runtimeId?.let { environment()["ARCANA_RUNTIME_ID"] = it }
             }
             .start()
         val writer = BufferedWriter(OutputStreamWriter(process.outputStream, StandardCharsets.UTF_8))
@@ -1230,6 +1341,24 @@ private fun Char.isHexDigit() = this in '0'..'9' || this in 'a'..'f' || this in 
 private fun JsonObject.text(key: String) = this[key]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
 
 private fun JsonObject.boolean(key: String) = this[key]?.jsonPrimitive?.booleanOrNull
+
+private fun OpsStructuredEventDto.startsOperation() = when (type) {
+    "phase" -> payload.text("state") == "started"
+    "telemetry" -> payload.text("kind") == "transport" && payload.text("status") == "started"
+    "command" -> payload.text("status") == "started"
+    else -> false
+}
+
+private fun OpsSessionCauseDto?.withCheckpoint(checkpoint: OpsSessionCauseDto?): OpsSessionCauseDto? {
+    if (checkpoint == null) return this
+    return checkpoint.copy(
+        phase = checkpoint.phase ?: this?.phase,
+        round = checkpoint.round ?: this?.round,
+        exitCode = checkpoint.exitCode ?: this?.exitCode,
+        trigger = checkpoint.trigger ?: this?.trigger?.takeIf { checkpoint.source == "process" },
+        deploymentRevision = checkpoint.deploymentRevision ?: this?.deploymentRevision?.takeIf { checkpoint.source == "process" },
+    )
+}
 
 internal fun arcanaSessionState(status: String?, active: Boolean) = when (status) {
     "awaiting_acceptance" -> OpsSessionStateDto.AWAITING_ACCEPTANCE

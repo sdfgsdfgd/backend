@@ -634,6 +634,30 @@ fun startService() {
     systemctl("start")
 }
 
+fun stopForDeploy() {
+    val marker = runCatching {
+        val invocation = q("systemctl show --property=InvocationID --value $service")
+            .takeIf { it.matches(Regex("[0-9a-f]{32}")) } ?: return@runCatching null
+        val runtimeLogs = System.getenv("LOG_DIR")?.takeIf(String::isNotBlank)?.let(::File) ?: logs
+        val directory = runtimeLogs.resolve("session-runtimes").apply { mkdirs() }
+        val target = directory.resolve("deploy-$invocation.json")
+        val staged = Files.createTempFile(directory.toPath(), ".deploy-", ".tmp")
+        try {
+            Files.writeString(staged, "{\"revision\":${head().jsonString()},\"timestampMs\":${System.currentTimeMillis()}}")
+            Files.move(staged, target.toPath(), REPLACE_EXISTING, ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(staged)
+        }
+        target
+    }.onFailure { log("⚠", "Could not record deployment stop: ${it.message}") }.getOrNull()
+    try {
+        systemctl("stop")
+    } catch (error: Exception) {
+        marker?.delete()
+        throw error
+    }
+}
+
 fun gradle(tasks: String) = run("./gradlew $tasks --warning-mode all", buildLog)
 
 fun scriptChanged(from: String, to: String): Boolean =
@@ -790,7 +814,7 @@ fun deploy() {
                 "runtime" -> {
                     log("✓", "verification passed; runtime systemd unit detected")
                     withRuntimeLock("runtime swap") {
-                        systemctl("stop")
+                        stopForDeploy()
                         gradle(":installServer")
                         startService()
                         localSmoke()

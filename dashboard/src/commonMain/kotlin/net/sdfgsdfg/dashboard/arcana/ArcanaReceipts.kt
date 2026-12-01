@@ -72,6 +72,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import net.sdfgsdfg.data.model.ArcanaModelOption
+import net.sdfgsdfg.data.model.OpsSessionCauseDto
 import net.sdfgsdfg.data.model.OpsSessionEventDto
 
 private const val ARCANA_TELEMETRY_SCHEMA = "arcana.telemetry.v1"
@@ -106,6 +107,7 @@ internal data class XTelemetryReceipt(
     val severity: String,
     val visibility: String,
     val operation: String,
+    val phase: String,
     val model: String,
     val outcome: String,
     val schema: String,
@@ -120,6 +122,7 @@ internal data class XTelemetryReceipt(
     val details: List<String>,
     val diffs: List<XTelemetryDiff>,
     val revision: Any,
+    val cause: OpsSessionCauseDto? = null,
 )
 
 @Immutable
@@ -149,6 +152,7 @@ internal fun OpsSessionEventDto.xTelemetryReceipt(): XTelemetryReceipt? {
         severity = payload.string("severity"),
         visibility = payload.string("visibility"),
         operation = fields.string("operation"),
+        phase = value.phase,
         model = fields.string("model"),
         outcome = fields.string("outcome"),
         schema = fields.string("schema"),
@@ -174,6 +178,7 @@ internal fun OpsSessionEventDto.xTelemetryReceipt(): XTelemetryReceipt? {
             XTelemetryDiff(diff.string("label"), lines).takeIf { lines.isNotEmpty() }
         },
         revision = xTransportKey(),
+        cause = cause,
     )
 }
 
@@ -374,7 +379,7 @@ private fun XTelemetryChip(receipt: XTelemetryReceipt, debugTelemetry: Boolean) 
     val expanded = disclosure ?: debugTelemetry
     val summary = remember(receipt) { receipt.xTelemetrySummary() }
     val hasDetail = remember(receipt) {
-        receipt.diffs.isNotEmpty() || receipt.details.isNotEmpty() || listOf(
+        receipt.cause != null || receipt.diffs.isNotEmpty() || receipt.details.isNotEmpty() || listOf(
             receipt.requestId,
             receipt.outcome,
             receipt.schema,
@@ -479,11 +484,13 @@ private fun XTelemetryReceipt.xTelemetryTone() = when {
 private fun XTelemetryReceipt.xTelemetrySummary(): String {
     val option = ArcanaModelOption.fromWire(model)
     val modelLabel = option?.label ?: model
-    val transport = option?.family?.transport?.name ?: "RPC"
+    val transport = if (phase.endsWith("_api")) "API" else option?.family?.transport?.name ?: "RPC"
     return when (kind) {
         "transport" -> buildList {
             add(
                 when {
+                    cause != null -> cause.xCauseSummary(includeTiming = false)
+                    status == "interrupted" -> "$transport interrupted"
                     status == "failed" -> "$transport failed"
                     traceStatus == "retained" -> "RPC · trace retained"
                     outcome.startsWith("reclaimed") -> "RPC recovered"
@@ -514,6 +521,66 @@ private fun XTelemetryReceipt.xTelemetrySummary(): String {
     }
 }
 
+internal fun OpsSessionCauseDto.xCauseSummary(includeTiming: Boolean = true): String {
+    val provider = when (phase) {
+        "deepseek_api" -> "DeepSeek"
+        "openai_api" -> "OpenAI"
+        else -> "Provider"
+    }
+    val title = when (trigger) {
+        "backend_deploy" -> "Interrupted by backend deploy"
+        "backend_restarted" -> "Interrupted by backend restart"
+        "backend_shutdown" -> "Interrupted by backend shutdown"
+        "user_stop" -> "Stopped by user"
+        "user_interrupt" -> "Interrupted by user"
+        else -> when {
+            signal != null || code == "interrupted" -> "Interrupted"
+            code == "runtime_lost" -> "Runtime lost · cause unknown"
+            code == "exit" -> "Agent process exited"
+            code == "startup_error" || code == "launch_failed" -> "Agent startup failed"
+            httpStatus == 429 -> "$provider rate limited"
+            code == "output_token_limit" -> "$provider output limit"
+            code == "timeout" -> "$provider request timed out"
+            code == "relay_interrupted" -> "Sandbox API relay interrupted"
+            code == "sandbox_error" -> "Arcana sandbox failed"
+            code == "preflight_failed" -> when (phase) {
+                "arcana_heal" -> "Arcana heal failed"
+                "galaxy_sync" -> "Galaxy sync failed"
+                else -> "Index preflight failed"
+            }
+            source == "transport" -> if (phase == "rpc") "RPC transport failed" else "API connection failed"
+            source == "provider" -> "$provider request failed"
+            else -> "Arcana error${detail?.let { " · $it" }.orEmpty()}"
+        }
+    }
+    return listOfNotNull(
+        title, signal, httpStatus?.let { "HTTP $it" },
+        exitCode?.takeIf { signal == null }?.let { "exit $it" },
+        round?.let { "Round $it" }, elapsedMs?.takeIf { includeTiming }?.xTelemetryDuration(),
+    ).joinToString(" · ")
+}
+
+private fun OpsSessionCauseDto.xCauseDetails() = listOfNotNull(
+    phase?.let { "Phase   ${it.replace('_', ' ')}" },
+    exitCode?.let { "Exit    $it" },
+    requestId?.let { "Request $it" },
+    deploymentRevision?.let { "Deploy  $it" },
+    detail?.let { "Reason  $it" },
+)
+
+@Composable
+internal fun XSessionCauseCard(cause: OpsSessionCauseDto, modifier: Modifier = Modifier) {
+    var expanded by remember(cause) { mutableStateOf(false) }
+    val details = cause.xCauseDetails()
+    val summary = cause.xCauseSummary()
+    Column(modifier.xRitualDisclosure(summary, expanded, summary, 8.dp) { expanded = !expanded }.padding(6.dp)) {
+        Text(summary, color = if (cause.signal != null || cause.trigger != null) amber else rose, fontSize = 10.sp)
+        AnimatedVisibility(expanded && details.isNotEmpty()) {
+            Text(details.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 9.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+    }
+}
+
 private fun XTelemetryReceipt.xTelemetryHint() = when (kind) {
     "transport" -> if (ArcanaModelOption.fromWire(model)?.apiEffort != null) "DeepSeek API request and token usage"
         else "Transport receipt · hover provenance · click for RPC and packet-trace detail"
@@ -523,7 +590,8 @@ private fun XTelemetryReceipt.xTelemetryHint() = when (kind) {
 
 private fun XTelemetryReceipt.xTelemetryDetail(): AnnotatedString = buildAnnotatedString {
     val metadata = buildList {
-        requestId.takeIf(String::isNotBlank)?.let { add("request  $it") }
+        addAll(cause?.xCauseDetails().orEmpty())
+        if (cause?.requestId == null) requestId.takeIf(String::isNotBlank)?.let { add("request  $it") }
         outcome.takeIf(String::isNotBlank)?.let { add("outcome  ${it.replace('_', ' ')}") }
         schema.takeIf(String::isNotBlank)?.let { add("schema   $it") }
         traceStatus.takeIf(String::isNotBlank)?.let { add("trace    ${it.replace('_', ' ')}") }
