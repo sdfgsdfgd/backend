@@ -369,6 +369,11 @@ internal class OpsSessionService(
             ))
             return
         }
+        if (saved.cause == null) {
+            // A normally completed session belongs to native history after replay expires.
+            emit(command.error("Session runtime is not available"))
+            return
+        }
         val checkpoint = saved.agent?.takeIf { saved.resumable }?.let { agent ->
             runCatching { adapter(agent).list(root).firstOrNull { it.sessionId == saved.sessionId } }.getOrNull()
         }
