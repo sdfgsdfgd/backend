@@ -233,6 +233,7 @@ private data class XInputUi(
     val notice: XSyncUiState? = null,
     val detail: String? = null,
     val choices: List<XInputChoice> = emptyList(),
+    val kind: String? = null,
 )
 @Immutable
 internal data class XArcanaActivity(val id: String, val label: String)
@@ -407,7 +408,7 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
             ?.let { event ->
                 val payload = event.structured?.payload ?: return@let null
                 val kind = payload.field("kind")
-                val choices = if (kind == "provider_recovery") {
+                val choices = if (kind == "provider_recovery" || kind == "entry_selection") {
                     (payload["options"] as? JsonArray).orEmpty().mapNotNull {
                         val option = it as? JsonObject ?: return@mapNotNull null
                         val value = option.field("value").takeIf(String::isNotBlank) ?: return@mapNotNull null
@@ -589,6 +590,7 @@ internal fun ArcanaSessionsTab(
                 if (query.text.isNotBlank()) Color(0xFF56307D) else Color(0xFF856321),
                 enabled,
                 choices = choices,
+                kind = pendingInput?.kind,
             )
         }
     }.let { input ->
@@ -2070,12 +2072,22 @@ private fun XRightStage(
                 }
             }
             if (inputUi.choices.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(inputUi.placeholder, color = amber, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                    inputUi.choices.forEach { choice ->
-                        key(choice.value) {
-                            TextButton(onClick = { onSend(choice.value) }, enabled = inputUi.enabled) {
-                                Text(choice.label)
+                if (inputUi.kind == "entry_selection") {
+                    XEntryChooser(
+                        prompt = inputUi.placeholder,
+                        choices = inputUi.choices,
+                        enabled = inputUi.enabled,
+                        onChoice = { onSend(it) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(inputUi.placeholder, color = amber, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        inputUi.choices.forEach { choice ->
+                            key(choice.value) {
+                                TextButton(onClick = { onSend(choice.value) }, enabled = inputUi.enabled) {
+                                    Text(choice.label)
+                                }
                             }
                         }
                     }
@@ -2114,6 +2126,77 @@ private fun XRightStage(
             val restingTop = height - input.height - travel * (1f - inputBias.value)
             val inputTop = restingTop + (heading.height - restingTop) * chooserProgress.value
             input.placeRelative(0, inputTop.roundToInt())
+        }
+    }
+}
+
+@Composable
+private fun XEntryChooser(
+    prompt: String,
+    choices: List<XInputChoice>,
+    enabled: Boolean,
+    onChoice: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        XSkeuoText("ARCANA ENTRY POINT", 20.sp, color = cyan.copy(alpha = 0.88f), maxLines = 1)
+        if (prompt.isNotBlank()) {
+            Text(
+                prompt,
+                color = Color(0xFFD9DEE6).copy(alpha = 0.76f),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp),
+        ) {
+            itemsIndexed(choices, key = { _, choice -> choice.value }) { index, choice ->
+                XGlassCard(
+                    selected = false,
+                    onClick = { if (enabled) onChoice(choice.value) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp, max = 92.dp),
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        XSkeuoText(
+                            "${index + 1}:  ${choice.label}",
+                            fontSize = 15.sp,
+                            color = Color(0xFFD4CC38).copy(alpha = if (enabled) 0.88f else 0.36f),
+                            maxLines = 2,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        )
+                        Text(
+                            choice.value,
+                            color = muted.copy(alpha = if (enabled) 0.56f else 0.28f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        if (!enabled) {
+            Text(
+                "Selection submitted · Esc returns to sessions",
+                color = muted.copy(alpha = 0.58f),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+            )
         }
     }
 }
@@ -2753,7 +2836,7 @@ private fun XProtocolEvent(event: OpsSessionEventDto, modifier: Modifier = Modif
     }.orEmpty()
     val resolutionKey = resolution.lowercase()
     val options = (payload["options"] as? JsonArray).orEmpty().map { option ->
-        if (payload.field("kind") == "provider_recovery" && option is JsonObject) option.field("label") else option.display(80)
+        if (payload.field("kind") in setOf("provider_recovery", "entry_selection") && option is JsonObject) option.field("label") else option.display(80)
     }.filter(String::isNotBlank)
     val color = when {
         input -> amber
