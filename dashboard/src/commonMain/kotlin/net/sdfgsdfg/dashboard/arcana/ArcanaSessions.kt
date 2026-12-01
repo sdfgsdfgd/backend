@@ -218,7 +218,7 @@ private data class XRepoPreview(
     val updated: String,
 )
 
-private data class XInputChoice(val value: String, val label: String)
+private data class XInputChoice(val value: String, val label: String, val details: JsonObject? = null)
 private data class XInputRequestUi(
     val kind: String,
     val prompt: String,
@@ -424,7 +424,7 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
                     (payload["options"] as? JsonArray).orEmpty().mapNotNull {
                         val option = it as? JsonObject ?: return@mapNotNull null
                         val value = option.field("value").takeIf(String::isNotBlank) ?: return@mapNotNull null
-                        XInputChoice(value, option.field("label").ifBlank { value })
+                        XInputChoice(value, option.field("label").ifBlank { value }, option.takeIf { kind == "entry_selection" })
                     }
                 } else emptyList()
                 XInputRequestUi(kind, payload.field("prompt"), payload.boolean("allow_empty") != false, event.sequence, choices)
@@ -2169,66 +2169,54 @@ private fun XEntryChooser(
     onChoice: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        XSkeuoText("ARCANA ENTRY POINT", 20.sp, color = cyan.copy(alpha = 0.88f), maxLines = 1)
-        if (prompt.isNotBlank()) {
-            Text(
-                prompt,
-                color = Color(0xFFD9DEE6).copy(alpha = 0.76f),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+    Column(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Choose entry point", color = cyan, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text("${choices.size} options", color = muted, fontSize = 10.sp)
         }
+        if (prompt.isNotBlank()) Text(prompt, color = muted, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         LazyColumn(
             modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            itemsIndexed(choices, key = { _, choice -> choice.value }) { index, choice ->
-                XGlassCard(
-                    selected = false,
-                    onClick = { if (enabled) onChoice(choice.value) },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp, max = 92.dp),
+            itemsIndexed(choices, key = { _, choice -> choice.value }) { _, choice ->
+                val details = choice.details
+                val project = details?.field("project").orEmpty()
+                val language = details?.field("language").orEmpty()
+                val path = details?.field("path").orEmpty()
+                val entry = details?.field("entry").orEmpty()
+                val function = details?.field("function").orEmpty()
+                val sourceSet = details?.field("source_set").orEmpty()
+                val count = details?.get("file_count")?.jsonPrimitive?.contentOrNull
+                val primary = details?.boolean("primary") == true
+                val interaction = remember { MutableInteractionSource() }
+                val hovered by interaction.collectIsHoveredAsState()
+                val tone = if (enabled) 1f else 0.4f
+                Column(
+                    Modifier.fillMaxWidth()
+                        .background(cyan.copy(alpha = if (hovered && enabled) 0.10f else 0.035f), RoundedCornerShape(10.dp))
+                        .border(1.dp, cyan.copy(alpha = if (hovered && enabled) 0.55f else 0.16f), RoundedCornerShape(10.dp))
+                        .clickable(interactionSource = interaction, indication = null, enabled = enabled) { onChoice(choice.value) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Column(
-                        Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        XSkeuoText(
-                            "${index + 1}:  ${choice.label}",
-                            fontSize = 15.sp,
-                            color = Color(0xFFD4CC38).copy(alpha = if (enabled) 0.88f else 0.36f),
-                            maxLines = 2,
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
-                        )
-                        Text(
-                            choice.value,
-                            color = muted.copy(alpha = if (enabled) 0.56f else 0.28f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(choice.value, color = cyan.copy(alpha = 0.65f * tone), fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                        Text(project.ifBlank { choice.label }, color = Color(0xFFE5EBF2).copy(alpha = tone), fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        if (language.isNotBlank()) Text(language, color = cyan.copy(alpha = tone), fontSize = 10.sp)
+                        if (primary) Text("PRIMARY", color = amber.copy(alpha = tone), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        if (count != null) Text("$count declared files", color = muted.copy(alpha = tone), fontSize = 10.sp, maxLines = 1)
                     }
+                    if (path.isNotBlank()) Text(path, color = Color(0xFFBCC9D7).copy(alpha = tone), fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val extra = listOf(entry, function.takeIf { it != entry }.orEmpty(), sourceSet).filter(String::isNotBlank).distinct().joinToString("  ·  ")
+                    if (extra.isNotBlank()) Text(extra, color = muted.copy(alpha = tone), fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        if (!enabled) {
-            Text(
-                "Selection submitted · Esc returns to sessions",
-                color = muted.copy(alpha = 0.58f),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-            )
-        }
+        if (!enabled) Text("Selection submitted", color = muted, fontSize = 10.sp)
     }
 }
 
