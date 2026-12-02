@@ -1228,7 +1228,15 @@ internal fun ArcanaSessionsTab(
                 }
                 Key.Escape -> if (!modified && phase != XPhase.REPOSITORIES) { back(); true } else false
                 Key.Enter, Key.NumPadEnter -> if (!modified && inputUi.choices.isEmpty()) { send(); true } else false
-                else -> false
+                else -> {
+                    val digit = event.utf16CodePoint
+                    if (modified || phase != XPhase.SESSION || inputUi.kind != "entry_selection" ||
+                        !inputUi.enabled || digit !in '1'.code..'9'.code) return@rememberUpdatedState null
+                    val choice = inputUi.choices.firstOrNull { it.value == digit.toChar().toString() }
+                        ?: return@rememberUpdatedState null
+                    send(choice.value)
+                    true
+                }
             }
         }
         handled.takeIf { it }
@@ -2204,7 +2212,7 @@ private fun XEntryChooser(
         XSkeuoText("ARCANA ENTRY POINT", 20.sp, color = cyan.copy(alpha = 0.88f), maxLines = 1)
         if (prompt.isNotBlank()) {
             Text(
-                prompt,
+                "$prompt  ·  Click or press a matching digit.",
                 color = Color(0xFFD9DEE6).copy(alpha = 0.76f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.sp,
