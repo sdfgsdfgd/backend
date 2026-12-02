@@ -219,6 +219,13 @@ private data class XRepoPreview(
 )
 
 private data class XInputChoice(val value: String, val label: String)
+
+private fun JsonObject.xInputChoices() = (this["options"] as? JsonArray).orEmpty().mapNotNull {
+    val option = it as? JsonObject ?: return@mapNotNull null
+    val value = option.field("value").takeIf(String::isNotBlank) ?: return@mapNotNull null
+    XInputChoice(value, option.field("label").ifBlank { value })
+}
+
 private data class XInputRequestUi(
     val kind: String,
     val prompt: String,
@@ -421,11 +428,7 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
                 val payload = event.structured?.payload ?: return@let null
                 val kind = payload.field("kind")
                 val choices = if (kind == "provider_recovery" || kind == "entry_selection") {
-                    (payload["options"] as? JsonArray).orEmpty().mapNotNull {
-                        val option = it as? JsonObject ?: return@mapNotNull null
-                        val value = option.field("value").takeIf(String::isNotBlank) ?: return@mapNotNull null
-                        XInputChoice(value, option.field("label").ifBlank { value })
-                    }
+                    payload.xInputChoices()
                 } else emptyList()
                 XInputRequestUi(kind, payload.field("prompt"), payload.boolean("allow_empty") != false, event.sequence, choices)
             },
@@ -3699,6 +3702,11 @@ private fun List<OpsSessionEventDto>.xTranscriptProjection(
                 continue
             }
             when (structured.type) {
+                "input_request" -> {
+                    val payload = structured.payload
+                    if (payload.field("kind") == "entry_selection" && payload.xInputChoices().isNotEmpty()) continue
+                    rendered += XRenderedEvent(event)
+                }
                 "agent_response" -> {
                     val identity = structured.round?.toString() ?: event.sequence?.toString() ?: event.xTransportKey()
                     rendered += XRenderedEvent(event, key = "arcana-round:$runtime:${structured.phase}:$identity")
