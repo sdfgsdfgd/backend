@@ -80,6 +80,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.draw.innerShadow
@@ -101,6 +102,8 @@ import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -218,12 +221,33 @@ private data class XRepoPreview(
     val updated: String,
 )
 
-private data class XInputChoice(val value: String, val label: String)
+private data class XInputChoice(val value: String, val label: String, val entry: XEntryLabel?)
+private data class XEntryLabel(
+    val name: String, val language: String, val role: String,
+    val target: String, val path: String, val fileCount: Int?,
+)
+
+private val xLegacyEntryLabel = Regex("""(.+?) \[(.+?) · (primary|secondary)\] (.*?) -> (.+) \((\d+) (?:declared )?files?\)""")
+
+private fun JsonObject.xEntryLabel(label: String): XEntryLabel? {
+    val name = field("project")
+    val path = field("path")
+    if (name.isNotBlank() && path.isNotBlank()) {
+        val role = boolean("primary")?.let { if (it) "primary" else "secondary" }.orEmpty()
+        val target = listOf(field("entry"), field("function"), field("source_set"))
+            .filter { it.isNotBlank() && it != path && it != name }.distinct().joinToString(" · ")
+        return XEntryLabel(name, field("language"), role, target, path, field("file_count").toIntOrNull())
+    }
+    return xLegacyEntryLabel.matchEntire(label)?.destructured?.let { (project, language, role, target, entryPath, files) ->
+        XEntryLabel(project, language, role, target, entryPath, files.toIntOrNull())
+    }
+}
 
 private fun JsonObject.xInputChoices() = (this["options"] as? JsonArray).orEmpty().mapNotNull {
     val option = it as? JsonObject ?: return@mapNotNull null
     val value = option.field("value").takeIf(String::isNotBlank) ?: return@mapNotNull null
-    XInputChoice(value, option.field("label").ifBlank { value })
+    val label = option.field("label").ifBlank { value }
+    XInputChoice(value, label, if (field("kind") == "entry_selection") option.xEntryLabel(label) else null)
 }
 
 private data class XInputRequestUi(
@@ -2194,30 +2218,13 @@ private fun XEntryChooser(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 4.dp),
         ) {
-            itemsIndexed(choices, key = { _, choice -> choice.value }) { index, choice ->
+            itemsIndexed(choices, key = { _, choice -> choice.value }) { _, choice ->
                 XGlassCard(
                     selected = false,
                     onClick = { if (enabled) onChoice(choice.value) },
-                    modifier = Modifier.heightIn(min = 56.dp, max = 92.dp),
+                    modifier = Modifier.heightIn(min = 56.dp),
                 ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        XSkeuoText(
-                            "${index + 1}:  ${choice.label}",
-                            fontSize = 15.sp,
-                            color = Color(0xFFD4CC38).copy(alpha = if (enabled) 0.88f else 0.36f),
-                            maxLines = 2,
-                        )
-                        Text(
-                            choice.value,
-                            color = muted.copy(alpha = if (enabled) 0.56f else 0.28f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    XEntryCardLabel(choice, Modifier.alpha(if (enabled) 1f else 0.45f))
                 }
             }
         }
@@ -2229,6 +2236,41 @@ private fun XEntryChooser(
                 fontSize = 9.sp,
             )
         }
+    }
+}
+
+@Composable
+private fun XEntryCardLabel(choice: XInputChoice, modifier: Modifier) {
+    val entry = choice.entry
+    if (entry == null) {
+        XSkeuoText("${choice.value}:  ${choice.label}", 15.sp, modifier, color = cyan, maxLines = 2)
+        return
+    }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text("${choice.value}:", color = muted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                XSkeuoText(entry.name, 28.sp, color = Color(0xFFA5F2D2), weight = FontWeight.SemiBold, maxLines = 1,
+                    modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(entry.name) })
+            }
+            entry.fileCount?.let { count ->
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(count.toString(), modifier = Modifier.alignByBaseline(), color = amber, fontSize = 23.sp,
+                        fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text(if (count == 1) "declared file" else "declared files", modifier = Modifier.alignByBaseline(),
+                        color = muted, fontSize = 11.sp)
+                }
+            }
+            if (entry.language.isNotBlank()) Text(entry.language, color = Color(0xFFD3B6FF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            if (entry.role.isNotBlank()) Text(entry.role, color = if (entry.role == "primary") Color(0xFFB2CFBE) else muted, fontSize = 11.sp)
+            if (entry.target.isNotBlank()) Text(entry.target, color = text, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        Text(entry.path, color = Color(0xFFA6C9E9), fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+            lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
