@@ -65,6 +65,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -74,6 +76,7 @@ import kotlinx.serialization.json.longOrNull
 import net.sdfgsdfg.data.model.ArcanaModelOption
 import net.sdfgsdfg.data.model.OpsSessionCauseDto
 import net.sdfgsdfg.data.model.OpsSessionEventDto
+import kotlin.time.Instant
 
 private const val ARCANA_TELEMETRY_SCHEMA = "arcana.telemetry.v1"
 private const val ARCANA_COMMAND_SCHEMA = "arcana.command.v1"
@@ -100,6 +103,15 @@ internal data class XTelemetryDiffLine(val kind: XDiffLineKind, val text: String
 internal data class XTelemetryDiff(val label: String, val lines: List<XTelemetryDiffLine>)
 
 @Immutable
+internal data class XGalaxyProgress(
+    val batch: Long?,
+    val total: Long,
+    val workerUpdateMs: Long?,
+    val checkpointBatch: Long?,
+    val checkpointMs: Long?,
+)
+
+@Immutable
 internal data class XTelemetryReceipt(
     val id: String,
     val kind: String,
@@ -123,6 +135,7 @@ internal data class XTelemetryReceipt(
     val diffs: List<XTelemetryDiff>,
     val revision: Any,
     val cause: OpsSessionCauseDto? = null,
+    val galaxy: XGalaxyProgress? = null,
 )
 
 @Immutable
@@ -179,6 +192,14 @@ internal fun OpsSessionEventDto.xTelemetryReceipt(): XTelemetryReceipt? {
         },
         revision = xTransportKey(),
         cause = cause,
+        galaxy = fields["batch_total"]?.jsonPrimitive?.longOrNull?.let { total ->
+            XGalaxyProgress(
+                fields["batch"]?.jsonPrimitive?.longOrNull, total,
+                fields["worker_update_ms"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0 },
+                fields["checkpoint_batch"]?.jsonPrimitive?.longOrNull,
+                fields["checkpoint_ms"]?.jsonPrimitive?.longOrNull,
+            )
+        },
     )
 }
 
@@ -486,6 +507,25 @@ private fun XTelemetryReceipt.xTelemetrySummary(): String {
     val modelLabel = option?.label ?: model
     val transport = if (phase.endsWith("_api")) "API" else option?.family?.transport?.name ?: "RPC"
     return when (kind) {
+        "galaxy" -> buildList {
+            add(when (status) {
+                "completed" -> "Galaxy published"
+                "failed" -> "Galaxy failed"
+                "interrupted" -> "Galaxy interrupted"
+                "started" -> "Galaxy preparing"
+                else -> "Galaxy updating"
+            })
+            galaxy?.let { progress ->
+                progress.batch?.let { add("batch $it/${progress.total}") }
+                val activity = progress.workerUpdateMs
+                if (activity != null) add("worker ${activity.xGalaxyTime()}")
+                else if (status == "running" && stage == "working") add("waiting for worker")
+                progress.checkpointBatch?.let { batch ->
+                    val time = progress.checkpointMs?.xGalaxyTime()
+                    add("checkpoint $batch/${progress.total}${time?.let { " at $it" }.orEmpty()}")
+                }
+            }
+        }.joinToString(" · ")
         "transport" -> buildList {
             add(
                 when {
@@ -582,11 +622,15 @@ internal fun XSessionCauseCard(cause: OpsSessionCauseDto, modifier: Modifier = M
 }
 
 private fun XTelemetryReceipt.xTelemetryHint() = when (kind) {
+    "galaxy" -> "Times show the last Codex event and the last saved Galaxy checkpoint."
     "transport" -> if (ArcanaModelOption.fromWire(model)?.apiEffort != null) "DeepSeek API request and token usage"
         else "Transport receipt · hover provenance · click for RPC and packet-trace detail"
     "json_repair" -> "JSON repair receipt · click for ordered validation and repair detail"
     else -> "Operational receipt · click for detail"
 }
+
+private fun Long.xGalaxyTime(): String = Instant.fromEpochMilliseconds(this)
+    .toLocalDateTime(TimeZone.currentSystemDefault()).time.toString().take(8)
 
 private fun XTelemetryReceipt.xTelemetryDetail(): AnnotatedString = buildAnnotatedString {
     val metadata = buildList {
