@@ -2190,7 +2190,7 @@ private fun XEntryChooser(
         }
         LazyColumn(
             modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 4.dp),
         ) {
@@ -2198,11 +2198,9 @@ private fun XEntryChooser(
                 XGlassCard(
                     selected = false,
                     onClick = { if (enabled) onChoice(choice.value) },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp, max = 92.dp),
+                    modifier = Modifier.heightIn(min = 56.dp, max = 92.dp),
                 ) {
                     Column(
-                        Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         XSkeuoText(
@@ -2210,7 +2208,6 @@ private fun XEntryChooser(
                             fontSize = 15.sp,
                             color = Color(0xFFD4CC38).copy(alpha = if (enabled) 0.88f else 0.36f),
                             maxLines = 2,
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
                         )
                         Text(
                             choice.value,
