@@ -164,7 +164,10 @@ def capture(out, user):
         remote = git(user, project, "remote", "get-url", "origin") if "origin" in remotes else ""
         match = re.fullmatch(r"(?:git@github.com:|https://github.com/)([\w.-]+/[\w.-]+?)(?:\.git)?", remote)
         item = {"revision": rev, "github": match[1] if match else None}
-        if not match or rel == "Desktop/kotlin/backend":
+        # A reviewed release may exist only on the seed. Package any revision without a known upstream copy.
+        if not match or rel == "Desktop/kotlin/backend" or not git(
+            user, project, "for-each-ref", "--format=%(refname)", "--contains=" + rev, "refs/remotes/origin/"
+        ):
             bundle = out / (name + ".bundle")
             with bundle.open("wb") as stream:
                 run(
