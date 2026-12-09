@@ -32,6 +32,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +59,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import net.sdfgsdfg.data.model.OPS_SUMMARY_PATH
+import net.sdfgsdfg.data.model.FleetSnapshotDto
 import net.sdfgsdfg.data.model.OpsStatusDto
 import net.sdfgsdfg.data.model.OpsSummaryDto
 import net.sdfgsdfg.data.model.OpsSignalDto
@@ -66,17 +70,59 @@ import net.sdfgsdfg.data.model.TestRunSummaryDto
 internal fun HomeTab(loadState: OpsLoadState, pageWidth: Dp, modifier: Modifier = Modifier) {
     when (loadState) {
         OpsLoadState.Loading -> LoadingPanel(pageWidth, modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp))
-        is OpsLoadState.Failed -> Box(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        is OpsLoadState.Failed -> Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             WorkSurface(
                 title = "Ops Summary Unavailable",
                 detail = loadState.message,
                 items = listOf(OPS_SUMMARY_PATH, "backend service", "local preview route"),
             )
+            loadState.lastFleet?.let { NodesCard(it.copy(stale = true), pageWidth) }
         }
         is OpsLoadState.Ready -> Column(modifier.fillMaxWidth()) {
             SummaryStrip(loadState.summary, pageWidth, modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp))
             RepoItems(loadState.summary.repos, loadState.summary.generatedAtMs, pageWidth)
+            loadState.summary.fleet?.let { NodesCard(it, pageWidth, Modifier.padding(horizontal = 12.dp)) }
         }
+    }
+}
+
+@Composable
+private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier = Modifier) {
+    val width = if (pageWidth < 980.dp) 500.dp else ((pageWidth - 44.dp) / 3).coerceAtLeast(310.dp)
+    Column(
+        modifier.padding(top = 12.dp).widthIn(max = width).fillMaxWidth()
+            .glassSurface(RoundedCornerShape(8.dp), cyan, glowAlpha = 0.09f, borderAlpha = 0.32f).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Nodes", color = text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        if (fleet.nodes.isEmpty()) Text("Waiting for a node to enroll", color = muted, fontSize = 12.sp)
+        fleet.nodes.forEachIndexed { index, node -> key(node.id) {
+            if (index > 0) Spacer(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
+            val light = when {
+                fleet.stale -> OpsStatusDto.UNKNOWN
+                node.online -> OpsStatusDto.OK
+                else -> OpsStatusDto.FAIL
+            }
+            val state = when { fleet.stale -> "Stale"; node.online -> "Online"; else -> "Offline" }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.semantics { contentDescription = state }) { StatusDot(light) }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(node.name, Modifier.weight(1f), color = text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        PanelBadge(BadgeSpec(if (node.primary) "Primary" else "Standby", if (node.primary) cyan else muted, strong = node.primary))
+                    }
+                    Text(node.ipv4, color = text, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    val minutes = ((fleet.observedAtMs - node.ipSinceMs).coerceAtLeast(0) / 60_000)
+                    val age = when {
+                        minutes >= 1440 -> "${minutes / 1440}d ${minutes % 1440 / 60}h"
+                        minutes >= 60 -> "${minutes / 60}h"
+                        else -> "${minutes}m"
+                    }
+                    val since = if (node.ipChanged) "IP changed" else "IP first seen"
+                    Text(if (fleet.stale) "Last known · $since $age ago" else "$since $age ago", color = muted, fontSize = 11.sp)
+                }
+            }
+        } }
     }
 }
 

@@ -124,6 +124,7 @@ fun DashboardApp(
         if (
             previous != null &&
             previous.repos == summary.repos &&
+            previous.fleet == summary.fleet && loadState is OpsLoadState.Ready &&
             summary.generatedAtMs - previous.generatedAtMs in -1_000L..1_000L
         ) {
             issueFrameTrace("summary-skip") { "source=$source generatedAt=${summary.generatedAtMs} ${summary.issueTraceShape()}" }
@@ -229,7 +230,7 @@ fun DashboardApp(
         while (true) {
             loadOpsSummary(
                 onLoaded = { if (mounted[0]) applySummary(it, "poll-summary") },
-                onFailed = { if (mounted[0]) loadState = OpsLoadState.Failed(it.ifBlank { "Failed to load ops summary" }) },
+                onFailed = { if (mounted[0]) loadState = OpsLoadState.Failed(it.ifBlank { "Failed to load ops summary" }, lastAppliedSummary?.fleet) },
             )
             delay(OPS_SUMMARY_REFRESH_MS)
         }

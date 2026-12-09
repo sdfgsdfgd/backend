@@ -87,6 +87,17 @@ private val opsJson = Json {
     encodeDefaults = true
 }
 
+private val fleetSnapshotFile = File(System.getenv("FLEET_SNAPSHOT_FILE") ?: "/run/backend-fleet/nodes.json")
+
+internal fun readFleetSnapshot(file: File = fleetSnapshotFile): net.sdfgsdfg.data.model.FleetSnapshotDto? =
+    if (!file.isFile) null else runCatching {
+        val snapshot = opsJson.decodeFromString<net.sdfgsdfg.data.model.FleetSnapshotDto>(file.readText())
+        snapshot.copy(stale = System.currentTimeMillis() - file.lastModified() > 20_000)
+    }.getOrNull()
+
+internal fun OpsSummaryDto.forViewer(viewer: OpsViewerDto) =
+    if (fleet == null || viewer.role == "admin") this else copy(fleet = null)
+
 private val opsZoneId = ZoneId.of("Australia/Melbourne")
 private val opsTimeFormatter = DateTimeFormatter
     .ofPattern("d MMM, h:mm a z", Locale.ENGLISH)
@@ -232,7 +243,9 @@ internal fun Route.opsRoutes(
             call.respondText("Not Found", status = HttpStatusCode.NotFound)
             return@get
         }
-        call.respond(withContext(Dispatchers.IO) { summary() })
+        val principal = viewer(call)
+        call.response.headers.append(HttpHeaders.CacheControl, "private, no-store")
+        call.respond(withContext(Dispatchers.IO) { summary().forViewer(principal) })
     }
 
     get(OPS_VIEWER_PATH) {
@@ -534,6 +547,7 @@ private fun opsSummary(
 
     return OpsSummaryDto(
         generatedAtMs = System.currentTimeMillis(),
+        fleet = readFleetSnapshot(),
         repos = listOf(
             RepoHealthDto(
                 id = "backend",

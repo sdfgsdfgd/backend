@@ -96,7 +96,13 @@ internal class OpsSocketHub(
     init {
         scope.launch(Dispatchers.IO) {
             var previous: ServerPyCiDto? = null
+            var previousFleet: net.sdfgsdfg.data.model.FleetSnapshotDto? = null
             while (isActive) {
+                if (clients.any { it.principal.viewer.role == "admin" }) {
+                    val fleet = readFleetSnapshot()?.copy(observedAtMs = 0)
+                    if (fleet != previousFleet) broadcastSummary()
+                    previousFleet = fleet
+                }
                 runCatching { serverPyCi.snapshot() }.onSuccess { next ->
                     if (previous != next) broadcastSummary()
                     previous = next
@@ -322,9 +328,10 @@ internal class OpsSocketHub(
     }
 
     private suspend fun Client.send(message: OpsSocketMessageDto) {
+        val visible = message.summary?.let { message.copy(summary = it.forViewer(principal.viewer)) } ?: message
         try {
             withTimeout(opsSocketSendTimeoutMs) {
-                sendLock.withLock { session.send(json.encodeToString(message)) }
+                sendLock.withLock { session.send(json.encodeToString(visible)) }
             }
         } catch (failure: Throwable) {
             session.call.application.attributes.getOrNull(NetworkRecovery.Key)
