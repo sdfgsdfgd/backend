@@ -360,9 +360,14 @@ def run():
                     change(config["user"], False)
                     deadline = 0
                 else:
-                    if not (RUN / "primary").exists():
-                        started = t
-                    change(config["user"], True)
+                    with (STATE / "election.lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        if not load(CONFIG)["elect"]:
+                            deadline = 0
+                            continue
+                        if not (RUN / "primary").exists():
+                            started = t
+                        change(config["user"], True)
                     if probe("http://127.0.0.1/_fleet/ready", b"ready") and probe(
                         "http://127.0.0.1:3300/api/health", b'"ok"'
                     ):
@@ -410,7 +415,9 @@ def main():
     sub.add_parser("shutdown")
     sub.add_parser("status")
     sub.add_parser("keys").add_argument("socks_port", type=int)
-    sub.add_parser("activate").add_argument("state", choices=["eligible", "standby"])
+    p = sub.add_parser("activate")
+    p.add_argument("state", choices=["eligible", "standby"])
+    p.add_argument("--if-idle", action="store_true", help="Hold an idle node before changing its release")
     args = parser.parse_args()
     if args.action == "settings":
         print(json.dumps(enrollment_settings(args.connection)))
@@ -459,8 +466,14 @@ def main():
     elif args.action == "activate":
         if args.state == "eligible" and (not cfg["managed"] or not (STATE / "release.json").exists()):
             raise SystemExit("Install and verify the node release before enabling election")
-        cfg["elect"] = args.state == "eligible"
-        write_json(CONFIG, cfg)
+        with (STATE / "election.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.if_idle and (any((RUN / flag).exists() for flag in ("primary", "funded", "broker-session", "broker-owner"))
+                                 or subprocess.run(["systemctl", "is-active", "--quiet", "backend.service"]).returncode == 0):
+                raise SystemExit("The node is serving. Switch ownership before staging a release.")
+            cfg = load(CONFIG)
+            cfg["elect"] = args.state == "eligible"
+            write_json(CONFIG, cfg)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,8 @@ import tarfile
 import tempfile
 import time
 
+import python_runtime
+from python_runtime import checksum
 from role import BASE, STATE, atomic, configure
 
 REPOS = [
@@ -57,11 +58,6 @@ def git(user, project, *args):
         .stdout.decode()
         .strip()
     )
-
-
-def checksum(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def verify_files(src, manifest):
@@ -238,6 +234,7 @@ def capture(out, user, application_data=None):
             if checksum(out / name) != donor["files"][name]:
                 raise ValueError("Application export changed: " + name)
         manifest["application_data_receipt_sha256"] = checksum(application_data / "release.json")
+    python_runtime.capture(out, home)
     manifest["files"] = {p.name: checksum(p) for p in out.iterdir() if p.is_file()}
     write_manifest = out / "release.json"
     write_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -384,7 +381,7 @@ def install(src, user, manifest):
     )
     os.chown(override, pwd.getpwnam(user).pw_uid, pwd.getpwnam(user).pw_gid)
     configure(user)
-    python_environments(user)
+    python_environments(user, src, manifest)
     as_user = ["runuser", "-u", user, "--"]
     leo = home / "Desktop/js/leospecial"
     node_dirs = sorted((home / ".nvm/versions/node").glob("*/bin/npm"))
@@ -412,7 +409,7 @@ def install(src, user, manifest):
     print("Service software staged. Database import and readiness are required before election.")
 
 
-def python_environments(user):
+def python_environments(user, src, manifest):
     home = Path(pwd.getpwnam(user).pw_dir)
     py = home / ".local/share/backend-fleet/tools"
     as_user = ["runuser", "-u", user, "--"]
@@ -426,16 +423,20 @@ def python_environments(user):
         ("Desktop/py/tradebot", ".local/share/tradebot/venv"),
     ]:
         venv = home / env
+        if Path(env) == python_runtime.PREFIX and python_runtime.INDEX in manifest["files"]:
+            python_runtime.install(src, user, manifest)
+            continue
         if not (venv / "bin/python").exists():
             run([*as_user, uv, "venv", "--seed", "--python", "3.13.7", str(venv)])
         run(
             [*as_user, uv, "pip", "install", "--python", str(venv / "bin/python"), "-r", "requirements.txt"],
             cwd=home / path,
         )
-    market_inputs(user)
+    index = load_json(src / python_runtime.INDEX) if python_runtime.INDEX in manifest["files"] else None
+    market_inputs(user, index)
 
 
-def market_inputs(user):
+def market_inputs(user, software=None):
     home = Path(pwd.getpwnam(user).pw_dir)
     project = home / "Desktop/py/tradebot"
     reporting_unit(user, project)
@@ -481,6 +482,20 @@ def market_inputs(user):
     )
     authority = project / "db/calibration/active_strategy_integrity.json"
     if not authority.is_file():
+        return
+    if software is None and (STATE / "staged.json").is_file():
+        stage = load_json(STATE / "staged.json")
+        src = Path(stage["source"])
+        if (src / python_runtime.INDEX).is_file():
+            index = src / python_runtime.INDEX
+            if (checksum(src / "release.json") != stage["release_sha256"]
+                    or checksum(index) != load_json(src / "release.json")["files"][index.name]):
+                raise ValueError("Staged Tradebot software reference has changed")
+            software = load_json(index)
+    if software is not None:
+        python_runtime.check_commissioning(home, software)
+        if python_runtime.inventory(home / python_runtime.PREFIX) != software:
+            raise ValueError("The installed environment differs from its sealed Tradebot software")
         return
     recorded = load_json(authority)["coverage"]["python"]["packages"]
     as_user = ["runuser", "-u", user, "--"]
@@ -850,6 +865,11 @@ def verify_release(src, user):
         raise SystemExit("Application release has not been staged")
     data = load_json(STATE / "data.json")
     manifest = load_json(src / "release.json")
+    if python_runtime.INDEX in manifest["files"]:
+        index = src / python_runtime.INDEX
+        if (checksum(index) != manifest["files"][index.name]
+                or python_runtime.inventory(home / python_runtime.PREFIX) != load_json(index)):
+            raise ValueError("Installed Tradebot software differs from the commissioned release")
     from service_credentials import PRIVATE_SYSTEM_FILES
     for name, expected in manifest.get("private_system_files", {}).items():
         if checksum(PRIVATE_SYSTEM_FILES[name]) != expected:
@@ -1096,7 +1116,7 @@ if __name__ == "__main__":
             verify_files(root, manifest)
         elif args.action == "sources":
             sync_sources(root, args.user, manifest)
-            python_environments(args.user)
+            python_environments(args.user, root, manifest)
         elif args.action == "restore":
             restore(root, manifest, args.user)
         elif args.action == "verify":
