@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Xvfb supplies a display. The window manager implements server_py's maximize request.
+openbox --sm-disable >/dev/null 2>&1 &
+for attempt in {1..50}; do
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #'; then exec "$@"; fi
+    sleep 0.1
+done
+echo "Fleet browser window manager did not become ready" >&2
+exit 1
