@@ -162,6 +162,7 @@ def main():
     p.add_argument("--hold", action="store_true", help="Finish provisioning with automatic takeover held")
     p.add_argument("--profile", type=Path, default=Path.home() / ".config/backend-fleet/rollout.json")
     p.add_argument("--socks-port", type=int, default=0)
+    p.add_argument("--replay-swap-gib", type=int, help="Verify this total swap capacity and configure bounded zswap on this node")
     p.add_argument("--git-access", nargs="+", metavar="OWNER/REPO")
     p.add_argument(
         "--seed", help="Trusted SSH host holding the private service release and dedicated tunnel bundle"
@@ -183,6 +184,8 @@ def main():
         help="Record an already commissioned and broker-verified node as the finance fallback",
     )
     args = p.parse_args()
+    if args.replay_swap_gib is not None and not 1 <= args.replay_swap_gib <= 128:
+        p.error("--replay-swap-gib must be between 1 and 128")
     if args.git_access:
         return git_access(args.host, args.git_access)
     if args.application_credentials_from:
@@ -281,6 +284,8 @@ def main():
         profile["nodes"][node["id"]] = {"name": node["name"], "ssh": args.host}
         atomic(client, json.dumps(profile, sort_keys=True).encode(), 0o600)
     print(f"Enrolled {node['name']} ({node['id']})", flush=True)
+    if args.replay_swap_gib is not None:
+        remote(args.host, "sudo", "-n", stage + "/enroll", "replay-swap", str(args.replay_swap_gib), "--compressed")
     if broker_session:
         report = json.loads(remote(args.host, "sudo", "-n", stage + "/enroll", "audit", capture=True))
         print(f"Verified membership and inventoried {len(report['units'])} installed units. "
