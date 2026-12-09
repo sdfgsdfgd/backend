@@ -367,6 +367,7 @@ def main():
                 )
             print("Verified the serving installation in place.")
             return
+        remote(args.host, "sudo", "-n", stage + "/enroll", "activate", "standby", "--if-idle")
         if report.get("release_sha256") == expected and not report.get("configuration_drift"):
             print(
                 f"Verified existing release. Reused {len(report['packages'])} packages, {len(report['units'])} units and {len(report['sources'])} checkouts."
