@@ -120,6 +120,18 @@ private fun Application.routes(runtime: BackendRuntime) = routing {
 
     get("/test") { call.respondText(" 🥰  [ OK ]") }
 
+    get("/_fleet/ready") {
+        if (!call.clientInfo().isLocal && (syntheticProbeToken == null || call.request.headers[syntheticProbeHeader]?.trim() != syntheticProbeToken)) {
+            call.respondText("Not Found", status = HttpStatusCode.NotFound)
+            return@get
+        }
+        val ready = runtime.requestEvents.isReady() && runCatching {
+            kotlinx.coroutines.withTimeout(1_500) { runtime.serverPy.pacingProfile() }
+        }.isSuccess
+        System.getenv("FLEET_NODE_ID")?.let { call.response.headers.append("X-Fleet-Node", it) }
+        call.respondText(if (ready) "ready" else "starting", status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable)
+    }
+
     // [ Ops API ] --> public on ops.sdfgsdfg.net; local preview only when deploy stamps BACKEND_ENV=local.
     opsRoutes(enablePeerSnapshots = true, opsSocketHub = runtime.opsSocket, opsHttp = runtime.opsHttp)
 

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Run from a verified release checkout as root. Re-running preserves keys, enrollment and application data.
+src=$(cd -- "$(dirname -- "$0")" && pwd)
+action=${1:?use packages, prepare, identity, join or status}; shift
+user=${FLEET_USER:-${SUDO_USER:-x}}
+dest=/usr/local/lib/backend-fleet
+if [[ $EUID != 0 ]]; then exec sudo FLEET_USER="$user" "$0" "$action" "$@"; fi
+getent passwd "$user" >/dev/null
+broker_packages=(python3-pyatspi python3-xlib libatk-wrapper-java-jni at-spi2-core xdotool xclip imagemagick tesseract-ocr tesseract-ocr-eng)
+
+install_tools() {
+    install -d -m755 "$dest" /run/backend-fleet
+    install -d -m700 /var/lib/backend-fleet
+    watcher_changed=0
+    for f in node.py role.py roles.json; do cmp -s "$src/$f" "$dest/$f" || watcher_changed=1; done
+    cmp -s "$src/fleet-node.service" /etc/systemd/system/fleet-node.service || watcher_changed=1
+    for file in node.py role.py roles.json broker_handover.py broker_adoption.py broker_warm.py gateway_profile.py; do
+        install -C -m644 "$src/$file" "$dest/$file"
+    done
+    install -C -m755 "$src/browser-session" "$dest/browser-session"
+    install -C -m644 "$src/fleet-node.service" /etc/systemd/system/fleet-node.service
+}
+
+case "$action" in
+broker-packages)
+    missing=()
+    for pkg in "${broker_packages[@]}"; do
+        if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then missing+=("$pkg"); fi
+    done
+    if ((${#missing[@]})); then
+        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${missing[@]}"
+    fi
+    /usr/bin/python3 -c 'import pyatspi, Xlib.display'
+    ;;
+packages)
+    # This stage is for a fresh node. Adoption of an existing active host uses prepare --observe.
+    if systemctl is-active --quiet backend.service; then
+        echo 'Existing active backend detected. Use prepare --observe to adopt it.' >&2; exit 1
+    fi
+    install_tools
+    loginctl enable-linger "$user"
+    systemctl start "user@$(id -u "$user").service"
+    python3 "$dest/role.py" configure --user "$user"
+    . /etc/os-release
+    install -d -m755 /etc/apt/keyrings
+    if ! dpkg-query -W -f='${db:Status-Abbrev}' postgresql-17 2>/dev/null | grep -q '^ii'; then
+        curl --fail --silent --show-error --location https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/backend-fleet-pgdg.asc
+        echo "deb [signed-by=/etc/apt/keyrings/backend-fleet-pgdg.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" > /etc/apt/sources.list.d/backend-fleet-pgdg.list
+    fi
+    if ! dpkg-query -W -f='${db:Status-Abbrev}' grafana 2>/dev/null | grep -q '^ii'; then
+        curl --fail --silent --show-error --location https://apt.grafana.com/gpg-full.key -o /etc/apt/keyrings/backend-fleet-grafana.asc
+        echo 'deb [signed-by=/etc/apt/keyrings/backend-fleet-grafana.asc] https://apt.grafana.com stable main' > /etc/apt/sources.list.d/backend-fleet-grafana.list
+    fi
+    if ! command -v google-chrome >/dev/null; then
+        curl -fLsS https://dl.google.com/linux/linux_signing_key.pub -o /etc/apt/keyrings/backend-fleet-chrome.asc
+        echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/backend-fleet-chrome.asc] https://dl.google.com/linux/chrome/deb/ stable main' > /etc/apt/sources.list.d/backend-fleet-chrome.list
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    need=()
+    for pkg in "${broker_packages[@]}"; do
+        if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then need+=("$pkg"); fi
+    done
+    if ! env PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v node' >/dev/null; then need+=(nodejs); fi
+    for pkg in git gh curl rsync openssh-server xvfb xauth x11-utils openbox python3-venv python3-dev build-essential g++ cmake pkg-config libssl-dev libffi-dev openjdk-21-jdk-headless postgresql-17 prometheus prometheus-node-exporter prometheus-process-exporter ripgrep netcat-openbsd dnsutils iputils-ping unzip; do
+        if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then need+=("$pkg"); fi
+    done
+    if [[ $(dpkg-query -W -f='${Version}' grafana 2>/dev/null || true) != 12.3.3 ]]; then need+=(grafana=12.3.3); fi
+    if ! command -v google-chrome >/dev/null; then need+=(google-chrome-stable); fi
+    if ((${#need[@]})); then
+        apt-get -o Acquire::Retries=3 update -qq
+        apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${need[@]}"
+    fi
+    ;;
+prepare)
+    if [[ -f /run/backend-fleet/broker-session || -f /run/backend-fleet/funded ]]; then
+        exec python3 "$dest/node.py" prepare --user "$user" "$@" --observe
+    fi
+    install_tools
+    python3 "$dest/node.py" prepare --user "$user" "$@"
+    if ((watcher_changed)); then
+        systemctl daemon-reload
+        if systemctl is-active --quiet fleet-node.service && [[ ! -f /run/backend-fleet/primary ]]; then systemctl restart fleet-node.service; fi
+    fi
+    ;;
+logs-packages)
+    tmp=$(mktemp -d)
+    trap 'rm -f "$tmp"/loki.deb "$tmp"/promtail.deb; rmdir "$tmp"' EXIT
+    for pkg in loki promtail; do
+        if [[ $(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true) == 3.6.6 ]]; then continue; fi
+        case "$pkg" in
+          loki) sum=861679aceba2ccf5f6fff5c865baa144f0e91c27ac4bf89f232b1e980577e0ee;;
+          promtail) sum=6530534377bd66f93ccdc88f9c44d7b868d33041cddfe5cb8defb48111ebe6a3;;
+        esac
+        arch=$(dpkg --print-architecture)
+        if [[ $arch != amd64 ]]; then echo 'This release requires its amd64 Loki packages' >&2; exit 1; fi
+        curl -fLsS --retry 3 "https://github.com/grafana/loki/releases/download/v3.6.6/${pkg}_3.6.6_${arch}.deb" -o "$tmp/$pkg.deb"
+        echo "$sum  $tmp/$pkg.deb" | sha256sum -c -
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$tmp/$pkg.deb"
+    done
+    ;;
+install)
+    release=${1:?verified release directory required}
+    python3 "$src/release.py" install "$release" --user "$user"
+    python3 "$src/release.py" restore "$release" --user "$user"
+    ;;
+replay-swap)
+    exec python3 "$src/release.py" replay-swap . --minimum-swap-gib "${1:?requested total swap in GiB}"
+    ;;
+verify|tools|audit|adopt|caches)
+    exec python3 "$src/release.py" "$action" "${1:-.}" --user "$user"
+    ;;
+join|identity|status|activate)
+    exec python3 "$dest/node.py" "$action" "$@"
+    ;;
+*) echo "Unknown enrollment action: $action" >&2; exit 2;;
+esac

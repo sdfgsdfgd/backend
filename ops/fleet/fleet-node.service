@@ -1,0 +1,22 @@
+[Unit]
+Description=Fleet membership and exclusive backend role
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/backend-fleet/config.json
+
+[Service]
+Type=notify
+RuntimeDirectory=backend-fleet
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
+ExecStart=/usr/bin/python3 /usr/local/lib/backend-fleet/node.py run
+ExecStopPost=/usr/bin/python3 /usr/local/lib/backend-fleet/node.py shutdown
+Restart=always
+RestartSec=2
+WatchdogSec=10s
+TimeoutStartSec=30
+TimeoutStopSec=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

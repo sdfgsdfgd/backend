@@ -1,0 +1,12 @@
+{
+  "system": {
+    "start": ["postgresql@17-main.service", "postgresql.service", "loki.service", "promtail.service", "prometheus-node-exporter.service", "prometheus-process-exporter.service", "prometheus.service", "grafana-server.service", "backend.service", "node-dir-usage.timer", "node-reachability.timer"],
+    "guard": ["node-dir-usage.service", "node-reachability.service", "frontend.service", "tradebot-journal-prune.timer", "tradebot-journal-prune.service"],
+    "funded": []
+  },
+  "user": {
+    "start": ["server_py.service", "frontend_leo.service", "arcana-issues-sync.timer", "arcana-issues-sync.path"],
+    "guard": ["arcana-issues-sync.service", "frontend.service", "backend.service", "tradebot-.timer", "tradebot-es-schedule.service", "tradebot-gold-schedule.service", "tradebot-mcl-schedule.service"],
+    "funded": ["tradebot-.service", "tradebot-.path", "tradebot-live.target", "tradebot-gold-trading.target", "tradebot-mcl-trading.target"]
+  }
+}

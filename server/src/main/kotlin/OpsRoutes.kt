@@ -135,7 +135,7 @@ private val backendFullSuiteArtifactLock = Any()
 private var backendFullSuiteArtifactCache: CachedTestArtifact? = null
 private const val githubWorkflowCacheMs = 10 * 60 * 1_000L
 private const val localRuntimeLabel = "local"
-private const val qRuntimeLabel = "remote q"
+private val linuxRuntimeLabel = "remote " + (System.getenv("FLEET_NODE_NAME") ?: "q")
 private const val macHostSnapshotUrl = "http://192.168.1.2/api/ops/host-snapshot"
 private const val qHostSnapshotUrl = "http://192.168.1.4/api/ops/host-snapshot"
 private val macSshTarget = System.getenv("OPS_MAC_SSH_TARGET")?.takeIf { it.isNotBlank() } ?: "x@192.168.1.2"
@@ -606,8 +606,8 @@ private fun hostSnapshot(
     localPreview: Boolean,
     serverPySelfTest: SelfTestSummaryDto? = latestServerPySelfTest()?.toOpsSelfTestSummary(),
 ): OpsHostSnapshotDto {
-    val backendRuntimeLabel = if (localPreview) localRuntimeLabel else qRuntimeLabel
-    val serverPyRuntimeLabel = if (System.getProperty("os.name").contains("Linux", ignoreCase = true)) qRuntimeLabel else localRuntimeLabel
+    val backendRuntimeLabel = if (localPreview) localRuntimeLabel else linuxRuntimeLabel
+    val serverPyRuntimeLabel = if (System.getProperty("os.name").contains("Linux", ignoreCase = true)) linuxRuntimeLabel else localRuntimeLabel
     val serverPyReady = if (serverPyRuntimeLabel == localRuntimeLabel) {
         tcpReady("127.0.0.1", 1453)
     } else {
@@ -632,7 +632,11 @@ private fun TestRunSummaryDto.withPeerArtifactUrl(localPreview: Boolean): TestRu
     if (localPreview && url?.startsWith("/") == true) copy(url = "https://ops.sdfgsdfg.net$url") else this
 
 private fun peerHostSnapshot(localPreview: Boolean, http: HttpClient): OpsHostSnapshotDto? {
-    val url = if (localPreview) qHostSnapshotUrl else macHostSnapshotUrl
+    val url = System.getenv("OPS_PEER_SNAPSHOT_URL") ?: when {
+        localPreview -> qHostSnapshotUrl
+        System.getenv("FLEET_NODE_ID") != null -> return null
+        else -> macHostSnapshotUrl
+    }
     val now = System.currentTimeMillis()
     val previous = synchronized(peerSnapshotLock) { peerSnapshotCache?.takeIf { it.url == url } }
     if (previous != null && previous.nextAttemptAtMs > now) {
@@ -640,7 +644,7 @@ private fun peerHostSnapshot(localPreview: Boolean, http: HttpClient): OpsHostSn
     }
     val fetched = fetchPeerHostSnapshot(url, http)
     val snapshot = fetched.getOrNull()
-        ?: (if (!localPreview) sshMacProcessSnapshot() else null)
+        ?: (if (!localPreview && url == macHostSnapshotUrl) sshMacProcessSnapshot() else null)
         ?: previous?.snapshot?.takeIf { now - it.generatedAtMs <= peerSnapshotStaleMs }
     val missed = fetched.isFailure && snapshot?.host != "ssh:$localRuntimeLabel"
     synchronized(peerSnapshotLock) {

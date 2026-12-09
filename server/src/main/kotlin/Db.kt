@@ -48,6 +48,10 @@ internal class RequestEvents : AutoCloseable {
     @Volatile private var database: Database? = null
     private var dataSource: HikariDataSource? = null
 
+    suspend fun isReady(): Boolean = withContext(Dispatchers.IO) {
+        database != null && runCatching { dataSource?.connection?.use { it.isValid(1) } == true }.getOrDefault(false)
+    }
+
     fun init() {
         if (database != null || closed.get()) return
         var opened: HikariDataSource? = null
