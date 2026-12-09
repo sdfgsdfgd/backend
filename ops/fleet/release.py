@@ -881,34 +881,7 @@ def application_build(directory, user):
     print("Verified backend build and source", meta["revision"][:12])
 
 
-def replay_swap(minimum_gib):
-    """Provision a private swap file on a size-constrained node without touching existing swap."""
-    gib = 1024**3
-    info = Path("/proc/meminfo").read_text()
-    current = int(re.search(r"(?m)^SwapTotal:\s+(\d+)", info)[1]) * 1024
-    target = STATE / "replay.swap"
-    if not 1 <= minimum_gib <= 128:
-        raise ValueError("Invalid requested swap size")
-    if current + 8 * 1024**2 >= minimum_gib * gib and not target.exists():
-        print("Existing swap meets the requested capacity.")
-        return
-    if not target.exists():
-        missing = max(1, (minimum_gib * gib - current - 8 * 1024**2 + gib - 1) // gib)
-        if shutil.disk_usage(STATE).free < (missing + 1) * gib:
-            raise ValueError("Insufficient free storage for swap")
-        if run(
-            ["findmnt", "-n", "-o", "FSTYPE", "-T", str(STATE)], capture_output=True, text=True
-        ).stdout.strip() not in {"ext4", "xfs"}:
-            raise ValueError("Use this filesystem's native swap provisioning")
-        with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as handle:
-            tmp = Path(handle.name)
-        try:
-            with tmp.open("r+b") as stream:
-                os.posix_fallocate(stream.fileno(), 0, missing * gib)
-            run(["mkswap", "--label", "backend-fleet", str(tmp)], stdout=subprocess.DEVNULL)
-            os.replace(tmp, target)
-        finally:
-            tmp.unlink(missing_ok=True)
+def activate_replay_swap(target):
     if target.is_symlink() or target.stat().st_uid != 0 or target.stat().st_mode & 0o077:
         raise ValueError("Unexpected swap file ownership or permissions")
     label = run(
@@ -919,7 +892,7 @@ def replay_swap(minimum_gib):
     unit = run(
         ["systemd-escape", "--path", "--suffix=swap", str(target)], capture_output=True, text=True
     ).stdout.strip()
-    atomic(
+    changed = atomic(
         Path("/etc/systemd/system") / unit,
         (
             "[Unit]\nDescription=Fleet replay swap\n[Swap]\nWhat="
@@ -927,11 +900,53 @@ def replay_swap(minimum_gib):
             + "\n[Install]\nWantedBy=swap.target\n"
         ).encode(),
     )
-    run(["systemctl", "daemon-reload"])
-    run(["systemctl", "enable", "--now", unit])
-    if str(target) not in Path("/proc/swaps").read_text():
+    if changed:
+        run(["systemctl", "daemon-reload"])
+    live = {line.split()[0] for line in Path("/proc/swaps").read_text().splitlines()[1:]}
+    if str(target) not in live or subprocess.run(["systemctl", "is-enabled", "--quiet", unit]).returncode:
+        run(["systemctl", "enable", "--now", unit])
+    if str(target) not in {line.split()[0] for line in Path("/proc/swaps").read_text().splitlines()[1:]}:
         raise ValueError("Swap did not activate")
-    print("Active fleet swap", target.stat().st_size // gib, "GiB. Existing swap retained.")
+
+
+def replay_swap(minimum_gib):
+    """Meet the requested minimum by adding space while all active swap stays online."""
+    if not 1 <= minimum_gib <= 128:
+        raise ValueError("Invalid requested swap size")
+    gib = 1024**3
+    tolerance = 8 * 1024**2  # Kernel swap headers are excluded from SwapTotal.
+
+    def available():
+        return int(re.search(r"(?m)^SwapTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
+
+    with (STATE / "replay-swap.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in sorted(STATE.glob("replay*.swap")):
+            if re.fullmatch(r"replay(?:-\d+)?\.swap", path.name):
+                activate_replay_swap(path)
+        missing = (minimum_gib * gib - available() - tolerance + gib - 1) // gib
+        if missing > 0:
+            if shutil.disk_usage(STATE).free < (missing + 1) * gib:
+                raise ValueError("Insufficient free storage for swap")
+            fs = run(["findmnt", "-n", "-o", "FSTYPE", "-T", str(STATE)], capture_output=True, text=True)
+            if fs.stdout.strip() not in {"ext4", "xfs"}:
+                raise ValueError("Use this filesystem's native swap provisioning")
+            target, part = STATE / "replay.swap", 2
+            while target.exists():
+                target, part = STATE / f"replay-{part}.swap", part + 1
+            with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as handle:
+                tmp = Path(handle.name)
+            try:
+                with tmp.open("r+b") as stream:
+                    os.posix_fallocate(stream.fileno(), 0, missing * gib)
+                run(["mkswap", "--label", "backend-fleet", str(tmp)], stdout=subprocess.DEVNULL)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+            activate_replay_swap(target)
+        if available() + tolerance < minimum_gib * gib:
+            raise ValueError("Active swap is below the requested total")
+        print("Verified at least", minimum_gib, "GiB total swap.")
 
 
 if __name__ == "__main__":
@@ -969,10 +984,11 @@ if __name__ == "__main__":
             if not all((params / name).is_file() for name in ("max_pool_percent", "enabled")):
                 raise SystemExit("The running kernel does not expose zswap")
             config = Path("/etc/tmpfiles.d/backend-fleet-replay-zswap.conf")
-            content = f"w {params}/max_pool_percent - - - - 8\nw {params}/enabled - - - - 1\n"
-            changed = atomic(config, content.encode())
-            if changed or (params / "enabled").read_text().strip() != "Y" or (params / "max_pool_percent").read_text().strip() != "8":
-                run(["systemd-tmpfiles", "--create", str(config)])
+            # Older Ubuntu kernels expose the packed allocator as an option, newer kernels use it directly.
+            content = (f"w- {params}/zpool - - - - zsmalloc\n"
+                       f"w {params}/max_pool_percent - - - - 8\nw {params}/enabled - - - - 1\n")
+            atomic(config, content.encode())
+            run(["systemd-tmpfiles", "--create", str(config)])
             if (params / "enabled").read_text().strip() != "Y" or (params / "max_pool_percent").read_text().strip() != "8":
                 raise ValueError("The requested compressed swap pool did not activate")
             print("Verified an 8 percent compressed swap pool for this node and future boots.")
