@@ -335,6 +335,8 @@ def main():
     print(f"Enrolled {node['name']} ({node['id']})", flush=True)
     if args.replay_swap_gib is not None:
         remote(args.host, "sudo", "-n", stage + "/enroll", "replay-swap", str(args.replay_swap_gib), "--compressed")
+    if broker_session or args.adopt:
+        remote(args.host, "sudo", "-n", stage + "/enroll", "monitoring")
     if broker_session:
         report = json.loads(remote(args.host, "sudo", "-n", stage + "/enroll", "audit", capture=True))
         print(f"Verified membership and inventoried {len(report['units'])} installed units. "

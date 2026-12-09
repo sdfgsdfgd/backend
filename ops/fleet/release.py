@@ -46,10 +46,38 @@ SYSTEM_FILES = [
     "usr/local/bin/node_dir_usage.sh",
     "usr/local/bin/node_reachability.sh",
 ]
+MONITOR_STORAGE = (
+    ("loki", "/var/lib/loki", "-w"),
+    ("promtail", "/var/lib/promtail", "-w"),
+    ("prometheus", "/var/lib/node_exporter/textfile_collector", "-r"),
+)
 
 
 def run(cmd, **kw):
     return subprocess.run(cmd, check=True, **kw)
+
+
+def monitoring():
+    parent = Path("/var/lib/node_exporter")
+    if not parent.is_dir():
+        run(["install", "-d", "-m0755", str(parent)])
+    for owner, path, access in MONITOR_STORAGE:
+        if not Path(path).is_dir() or subprocess.run(["runuser", "-u", owner, "--", "test", access, path]).returncode:
+            run(["install", "-d", "-m0755", "-o", owner, "-g", str(pwd.getpwnam(owner).pw_gid), path])
+    drop = Path("/etc/systemd/system/promtail.service.d/93-backend-fleet.conf")
+    if atomic(drop, (BASE / "promtail.conf").read_bytes()):
+        run(["systemctl", "daemon-reload"])
+    # Older installed collectors use pipefail. A refused DNS query must publish a failed probe.
+    probe = Path("/usr/local/bin/node_reachability.sh")
+    if probe.is_file():
+        source = probe.read_text()
+        legacy = '  answers=$(dig +time=2 +tries=1 +short "$host" @1.1.1.1 2>/dev/null | sed \'/^$/d\' | wc -l)'
+        if legacy in source.splitlines():
+            data = source.replace(legacy + "\n", legacy + " || answers=0\n", 1).encode()
+            run(["bash", "-n"], input=data)
+            st = probe.stat()
+            atomic(probe, data, st.st_mode & 0o777)
+            os.chown(probe, st.st_uid, st.st_gid)
 
 
 def git(user, project, *args):
@@ -363,6 +391,7 @@ def install(src, user, manifest):
         elif not parent.is_symlink() and parent.stat().st_uid == 0 and parent.stat().st_mode & 0o055 == 0:
             os.chown(parent, account.pw_uid, account.pw_gid)
     run(["tar", "-C", "/", "--no-overwrite-dir", "-xzf", str(src / "runtime.tar.gz")])
+    monitoring()
     if "tradebot_timers" in manifest:
         atomic(STATE / "stock-timers.json", json.dumps(manifest["tradebot_timers"]).encode(), 0o600)
     if "gateway_dir" in manifest:
@@ -603,6 +632,9 @@ def inventory(user):
     home = Path(pwd.getpwnam(user).pw_dir)
     uid = str(pwd.getpwnam(user).pw_uid)
     report = {"packages": {}, "sources": {}, "units": {}, "files": {}, "missing": []}
+    for owner, path, access in MONITOR_STORAGE:
+        if not Path(path).is_dir() or subprocess.run(["runuser", "-u", owner, "--", "test", access, path]).returncode:
+            report["missing"].append(owner + " access to " + path)
     packages = "git gh curl rsync ripgrep openssh-server google-chrome-stable openjdk-21-jdk-headless postgresql-17 grafana loki promtail prometheus prometheus-node-exporter prometheus-process-exporter".split()
     if (home / ".config/systemd/user/server_py.service.d/95-backend-fleet-release.conf").exists():
         packages += ["xvfb", "openbox", "xauth"]
@@ -691,7 +723,7 @@ def inventory(user):
     static = set(report["units"].values()) | {s for s in report["files"] if s.startswith("/etc/")}
     for manager in ("user", "system"):
         for dropin in (Path("/etc/systemd") / manager).glob("*.d/*"):
-            if dropin.name in ("92-backend-fleet.conf", "96-node-credentials.conf", "96-fleet-db.conf"):
+            if dropin.name in ("92-backend-fleet.conf", "93-backend-fleet.conf", "96-node-credentials.conf", "96-fleet-db.conf"):
                 static.add(str(dropin))
     for path in (
         Path("/usr/local/lib/backend-fleet/browser-session"),
@@ -1024,6 +1056,7 @@ if __name__ == "__main__":
         choices=[
             "capture",
             "capture-data",
+            "monitoring",
             "check-files",
             "install",
             "sources",
@@ -1046,7 +1079,9 @@ if __name__ == "__main__":
     args = p.parse_args()
     os.umask(0o077)
     root = args.directory.resolve()
-    if args.action == "reporting-unit":
+    if args.action == "monitoring":
+        monitoring()
+    elif args.action == "reporting-unit":
         reporting_unit(args.user, root)
     elif args.action == "replay-swap":
         replay_swap(args.minimum_swap_gib)
