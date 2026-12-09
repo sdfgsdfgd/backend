@@ -18,7 +18,7 @@ import time
 
 import python_runtime
 from python_runtime import checksum
-from role import BASE, STATE, atomic, configure
+from role import BASE, RUN, STATE, atomic, configure, ctl
 
 REPOS = [
     "Desktop/kotlin/backend",
@@ -78,6 +78,27 @@ def monitoring():
             st = probe.stat()
             atomic(probe, data, st.st_mode & 0o777)
             os.chown(probe, st.st_uid, st.st_gid)
+
+
+def managed_browser(user, fresh=False):
+    account = pwd.getpwnam(user)
+    home = Path(account.pw_dir)
+    path = home / ".config/systemd/user/server_py.service.d/95-backend-fleet-release.conf"
+    launcher = "/usr/local/lib/backend-fleet/browser-session"
+    if fresh:
+        server = home / "Desktop/py/server_py"
+        body = (f'[Service]\nExecStartPre=\nExecStart=\nExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" '
+                f'{launcher} {server}/venv/bin/python {server}/z_grpc_server.py\n')
+    else:
+        body = path.read_text() if path.is_file() else ""
+        if launcher not in body or re.search(r"(?m)^ExecStop=", body):
+            return
+    # systemd owns this private X server and all its children. The legacy process-name kill also matches its own shell.
+    body = body.replace("[Service]\n", "[Service]\nExecStop=\nKillMode=control-group\n", 1)
+    if atomic(path, body.encode()):
+        os.chown(path, account.pw_uid, account.pw_gid)
+        if not fresh:
+            ctl(user, "user", "daemon-reload")
 
 
 def git(user, project, *args):
@@ -400,15 +421,7 @@ def install(src, user, manifest):
         if not link.exists():
             link.symlink_to(target)
     # Service versions are deployed by the fleet release. Leave Git hooks and upstream worktrees intact.
-    override = home / ".config/systemd/user/server_py.service.d/95-backend-fleet-release.conf"
-    server = home / "Desktop/py/server_py"
-    atomic(
-        override,
-        (
-            f'[Service]\nExecStartPre=\nExecStart=\nExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" /usr/local/lib/backend-fleet/browser-session {server}/venv/bin/python {server}/z_grpc_server.py\n'
-        ).encode(),
-    )
-    os.chown(override, pwd.getpwnam(user).pw_uid, pwd.getpwnam(user).pw_gid)
+    managed_browser(user, fresh=True)
     configure(user)
     python_environments(user, src, manifest)
     as_user = ["runuser", "-u", user, "--"]
@@ -469,6 +482,24 @@ def market_inputs(user, software=None):
     home = Path(pwd.getpwnam(user).pw_dir)
     project = home / "Desktop/py/tradebot"
     reporting_unit(user, project)
+    if (STATE / "config.json").is_file() and not (STATE / "native-trading.json").exists() and not any(
+        (RUN / name).exists() for name in ("funded", "broker-session", "broker-owner")
+    ):
+        # These stock dispatchers read both files before deciding which calendar is due.
+        # Leave the timers installed. Remove the staging condition before native source adoption.
+        needed = ("live_capital_plan.json", "active_strategy_integrity.json")
+        selection_present = all((project / "db/calibration" / name).is_file() for name in needed)
+        gate = "[Unit]\n" + "".join("ConditionPathExists=%h/Desktop/py/tradebot/db/calibration/" + n + "\n" for n in needed)
+        changed = False
+        for champion in ("gold", "mcl"):
+            path = Path("/etc/systemd/user") / f"tradebot-{champion}-schedule.service.d/95-backend-fleet-selection.conf"
+            if not selection_present:
+                changed = atomic(path, gate.encode()) or changed
+            elif path.is_file() and path.read_text() == gate:
+                path.unlink()
+                changed = True
+        if changed:
+            ctl(user, "user", "daemon-reload")
     python = str(home / ".local/share/tradebot/venv/bin/python")
     owner = ["runuser", "-u", user, "--", python]
     probe = [*owner, "-c", "from tradebot.live.common.gateway_process import __file__"]
@@ -1057,6 +1088,7 @@ if __name__ == "__main__":
             "capture",
             "capture-data",
             "monitoring",
+            "configure-installed",
             "check-files",
             "install",
             "sources",
@@ -1079,8 +1111,10 @@ if __name__ == "__main__":
     args = p.parse_args()
     os.umask(0o077)
     root = args.directory.resolve()
-    if args.action == "monitoring":
+    if args.action in ("monitoring", "configure-installed"):
         monitoring()
+        if args.action == "configure-installed":
+            managed_browser(args.user)
     elif args.action == "reporting-unit":
         reporting_unit(args.user, root)
     elif args.action == "replay-swap":

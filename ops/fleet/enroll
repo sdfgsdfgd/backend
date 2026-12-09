@@ -109,7 +109,7 @@ replay-swap)
     minimum=${1:?requested total swap in GiB}; shift
     exec python3 "$src/release.py" replay-swap . --minimum-swap-gib "$minimum" "$@"
     ;;
-verify|tools|audit|adopt|caches|monitoring)
+verify|tools|audit|adopt|caches|monitoring|configure-installed)
     exec python3 "$src/release.py" "$action" "${1:-.}" --user "$user"
     ;;
 join|identity|status|activate)
