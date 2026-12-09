@@ -191,15 +191,15 @@ def main():
     p.add_argument("host", help="Existing verified SSH alias")
     p.add_argument("--name")
     p.add_argument("--ssh-host", help="SSH endpoint advertised to peers")
-    p.add_argument("--registry", default="https://sdfgsdfg.net/__fleet")
-    p.add_argument("--legacy-url", default="https://sdfgsdfg.net/test")
+    p.add_argument("--registry")
+    p.add_argument("--legacy-url")
     p.add_argument("--admin-file", type=Path, default=Path.home() / ".config/backend-fleet/admin.key")
     p.add_argument("--observe", action="store_true", help="Leave existing workload startup untouched")
     p.add_argument("--adopt", action="store_true", help="Verify and reuse an existing native installation")
     p.add_argument("--membership-only", action="store_true", help="Enroll while staging a release separately")
     p.add_argument("--hold", action="store_true", help="Finish provisioning with automatic takeover held")
     p.add_argument("--profile", type=Path, default=Path.home() / ".config/backend-fleet/rollout.json")
-    p.add_argument("--socks-port", type=int, default=0)
+    p.add_argument("--socks-port", type=int)
     p.add_argument("--replay-swap-gib", type=int, help="Verify this total swap capacity and configure bounded zswap on this node")
     p.add_argument("--git-access", nargs="+", metavar="OWNER/REPO")
     p.add_argument(
@@ -241,8 +241,6 @@ def main():
             atomic(client, json.dumps(profile, sort_keys=True).encode(), 0o600)
         print("Verified the commissioned broker route on", args.host)
         return
-    if not args.name or not args.ssh_host:
-        p.error("Supply the node display name and its reachable SSH address")
     use_mirrors = not any((args.seed, args.release, args.ingress))
     if args.profile.is_file() and not (args.observe or args.adopt or args.membership_only):
         profile = json.loads(args.profile.read_text())
@@ -266,6 +264,16 @@ def main():
     subprocess.run(
         ["rsync", "-a", "--exclude=__pycache__", str(BASE) + "/", f"{args.host}:{stage}/"], check=True
     )
+    saved = remote(args.host, "sh", "-c", 'exec sudo -n python3 "$1" settings "$SSH_CONNECTION"',
+                   "fleet-settings", stage + "/node.py", capture=True)
+    for field, value in json.loads(saved).items():
+        if getattr(args, field) is None:
+            setattr(args, field, value)
+    if not args.ssh_host:
+        p.error("Supply --ssh-host with the new node's address reachable by fleet peers")
+    client = Path.home() / ".config/backend-fleet/client.json"
+    if client.is_file() and json.loads(client.read_text())["registry"] != args.registry:
+        p.error("The existing client profile uses a different registry")
     native = (
         remote(
             args.host,
@@ -314,7 +322,6 @@ def main():
         {"registry": args.registry}, "ticket", {**node, "eligible": True}, args.admin_file.read_text().strip()
     )
     remote(args.host, "sudo", "-n", stage + "/enroll", "join", input=(ticket["ticket"] + "\n").encode())
-    client = Path.home() / ".config/backend-fleet/client.json"
     client.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with client.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

@@ -12,6 +12,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -92,6 +93,31 @@ def identity(config):
     }
 
 
+def enrollment_settings(connection=""):
+    config = load(CONFIG) if CONFIG.exists() else {}
+    address = config.get("ssh_host")
+    if not address and shutil.which("tailscale"):
+        try:
+            mesh = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=3)
+            if mesh.returncode == 0:
+                address = str(ipaddress.IPv4Address(mesh.stdout.strip()))
+        except (ValueError, subprocess.TimeoutExpired):
+            pass
+    # A private address reached from the operator's LAN may be unreachable from other nodes.
+    if not address:
+        fields = connection.split()
+        if len(fields) == 4 and fields[3] == "22":
+            ip = ipaddress.ip_address(fields[2])
+            if ip.version == 4 and ip.is_global:
+                address = str(ip)
+    env = Path("/etc/backend-fleet/node.env")
+    peer = re.search(r'^OPS_PEER_SNAPSHOT_URL="([^"\r\n]+)"$', env.read_text(), re.M) if env.is_file() else None
+    return dict(name=config.get("name") or socket.gethostname().split(".")[0], ssh_host=address,
+                registry=config.get("registry", "https://sdfgsdfg.net/__fleet"),
+                legacy_url=config.get("legacy", "https://sdfgsdfg.net/test"), socks_port=config.get("socks_port", 0),
+                ops_peer=peer.group(1) if peer else None)
+
+
 def setup(args):
     account = pwd.getpwnam(args.user)
     root = user_dir(account.pw_name)
@@ -125,12 +151,14 @@ def setup(args):
         legacy=args.legacy_url,
         socks_port=args.socks_port,
     )
+    if not re.fullmatch(r"[\w .-]{1,63}", config["name"]):
+        raise ValueError("Invalid display name")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", config["ssh_host"]):
+        raise ValueError("Invalid advertised SSH host")
     if not args.observe:
         configure(args.user)
     config["managed"] = config.get("managed", False) or not args.observe
     write_json(CONFIG, config)
-    if not re.fullmatch(r"[\w .-]{1,63}", config["name"]):
-        raise ValueError("Invalid display name")
     env = f'FLEET_NODE_NAME="{config["name"]}"\nFLEET_NODE_ID={load(IDENTITY)["id"]}\n'
     if args.ops_peer:
         url = urllib.parse.urlsplit(args.ops_peer)
@@ -366,13 +394,14 @@ def run():
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("settings").add_argument("connection", nargs="?", default="")
     p = sub.add_parser("prepare")
     p.add_argument("--user", required=True)
-    p.add_argument("--name", required=True)
-    p.add_argument("--ssh-host", required=True)
-    p.add_argument("--registry", default="https://sdfgsdfg.net/__fleet")
-    p.add_argument("--legacy-url", default="https://sdfgsdfg.net/test")
-    p.add_argument("--socks-port", type=int, default=0)
+    p.add_argument("--name")
+    p.add_argument("--ssh-host")
+    p.add_argument("--registry")
+    p.add_argument("--legacy-url")
+    p.add_argument("--socks-port", type=int)
     p.add_argument("--observe", action="store_true")
     p.add_argument("--ops-peer")
     sub.add_parser("identity")
@@ -383,7 +412,15 @@ def main():
     sub.add_parser("keys").add_argument("socks_port", type=int)
     sub.add_parser("activate").add_argument("state", choices=["eligible", "standby"])
     args = parser.parse_args()
+    if args.action == "settings":
+        print(json.dumps(enrollment_settings(args.connection)))
+        return
     if args.action == "prepare":
+        for key, value in enrollment_settings().items():
+            if getattr(args, key) is None:
+                setattr(args, key, value)
+        if not args.ssh_host:
+            parser.error("Supply --ssh-host with the address reachable by fleet peers")
         return setup(args)
     if args.action == "keys":
         return reconcile_keys(json.load(sys.stdin), args.socks_port)
