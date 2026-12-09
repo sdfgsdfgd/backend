@@ -391,6 +391,7 @@ def python_environments(user):
 def market_inputs(user):
     home = Path(pwd.getpwnam(user).pw_dir)
     project = home / "Desktop/py/tradebot"
+    reporting_unit(user, project)
     python = str(home / ".local/share/tradebot/venv/bin/python")
     owner = ["runuser", "-u", user, "--", python]
     probe = [*owner, "-c", "from tradebot.live.common.gateway_process import __file__"]
@@ -459,6 +460,22 @@ def market_inputs(user):
             cwd=project,
         )
     print("Verified commissioned Python versions for", len(recorded), "packages.", flush=True)
+
+
+def reporting_unit(user, project):
+    """Install the resident Bot reader when supplied by this Tradebot release."""
+    unit = "tradebot-portfolio-reader.service"
+    source = project / "deploy/systemd" / unit
+    if not source.is_file():
+        return
+    dest = Path(pwd.getpwnam(user).pw_dir) / ".config/systemd/user" / unit
+    if dest.exists() or dest.is_symlink():
+        if not dest.is_file() or dest.read_bytes() != source.read_bytes():
+            raise ValueError("The installed Bot reader differs from this release")
+        return
+    run(["runuser", "-u", user, "--", "install", "-D", "-m", "0644", str(source), str(dest)])
+    uid = pwd.getpwnam(user).pw_uid
+    run(["runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user", "daemon-reload"])
 
 
 def tools(user):
@@ -580,6 +597,8 @@ def inventory(user):
             ]
             if (STATE / "stock-timers.json").exists():
                 units += load_json(STATE / "stock-timers.json")
+            if (home / "Desktop/py/tradebot/deploy/systemd/tradebot-portfolio-reader.service").is_file():
+                units.append("tradebot-portfolio-reader.service")
         prefix = (
             []
             if manager == "system"
@@ -928,6 +947,7 @@ if __name__ == "__main__":
             "build",
             "caches",
             "replay-swap",
+            "reporting-unit",
         ],
     )
     p.add_argument("directory", type=Path)
@@ -936,7 +956,9 @@ if __name__ == "__main__":
     args = p.parse_args()
     os.umask(0o077)
     root = args.directory.resolve()
-    if args.action == "replay-swap":
+    if args.action == "reporting-unit":
+        reporting_unit(args.user, root)
+    elif args.action == "replay-swap":
         replay_swap(args.minimum_swap_gib)
     elif args.action == "caches":
         market_inputs(args.user)

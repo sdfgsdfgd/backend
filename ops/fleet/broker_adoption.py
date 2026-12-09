@@ -12,15 +12,16 @@ from uuid import UUID
 
 from tradebot.client import IBKRClient
 from tradebot.config import auxiliary_client_config, load_config
-from tradebot.live.common.account_lock import default_account_lock_path
-from tradebot.live.common.active_strategy_integrity import ACTIVE_STRATEGY_INTEGRITY_POINTER
+from role import atomic
+from tradebot.live.common.account_lock import default_account_lock_path, live_account_lock
+from tradebot.live.common.active_strategy_integrity import ACTIVE_STRATEGY_INTEGRITY_POINTER, active_strategy_integrity_failures
 from tradebot.live.common.active_strategy_integrity_activation import (
     _prepare_activation, _require_broker_scope_state, activate_quiesced, adoption_request, quiesced_strategy_scope,
 )
 from tradebot.live.common.capital_stability import PORTFOLIO_CAPITAL_STABILITY_PATH
 from tradebot.live.common.ledger import _ledger_signature
 from tradebot.live.common.order_evidence import broker_account_snapshot
-from tradebot.live.tqqq.ownership import _MEMBERS, TQQQ_GROUP_ADOPTION_PATH
+from tradebot.live.tqqq.ownership import _MEMBERS, TQQQ_GROUP_ADOPTION_PATH, _load_context, _load_receipt, _logical_states, _reconcile
 
 
 async def adopt(adoption_id, witness):
@@ -36,11 +37,36 @@ async def adopt(adoption_id, witness):
     ], text=True, timeout=20).splitlines()
     if json.loads(fence[0]) != incumbent or fence[-1] != incumbent["boot"]:
         raise ValueError("The previous node's execution fence changed")
-    evidence = json.loads(witness.read_bytes())
-    if (runtime / "funded").exists() or evidence["node"] != (runtime / "node-id").read_text().strip():
-        raise ValueError("Witness is outside this paused broker session")
+    if (runtime / "funded").exists():
+        raise ValueError("Pause the broker's order workers before source maintenance")
+    node = (runtime / "node-id").read_text().strip()
     capital = root / "db/calibration/live_capital_plan.json"
     pointer = root / ACTIVE_STRATEGY_INTEGRITY_POINTER
+    client = IBKRClient(replace(auxiliary_client_config(load_config(), 6589), readonly=True, account_bootstrap=False))
+    if adoption_id == "capture":
+        with live_account_lock(default_account_lock_path()):
+            if active_strategy_integrity_failures(root, source_only=True):
+                raise ValueError("The installed source must match its commissioned receipt before capture")
+            context = _load_context(root, capital)
+            group = _load_receipt(root, context)
+            logical = _logical_states(root, context)
+            await client.connect()
+            try:
+                broker = await broker_account_snapshot(client, base_currency=context["plan"]["account"]["base_currency"])
+            finally:
+                await client.disconnect()
+            ownership = _reconcile(logical, broker, context)
+            if broker["open_orders"] or ownership["state"] not in {"HF_OWNED", "GTH_OWNED", "FLAT"}:
+                raise ValueError("The incumbent positions and orders require reconciliation")
+            evidence = dict(node=node, session=incumbent, broker=broker, logical=logical,
+                            capital_sha256=hashlib.sha256(capital.read_bytes()).hexdigest(),
+                            receipt_sha256=hashlib.sha256(pointer.read_bytes()).hexdigest(), group_receipt=group["receipt_id"])
+            atomic(witness, json.dumps(evidence).encode(), 0o600)
+        print("Captured commissioned positions, ownership and source receipt under the account lock.", flush=True)
+        return
+    evidence = json.loads(witness.read_bytes())
+    if evidence["node"] != node or evidence.get("session", incumbent) != incumbent:
+        raise ValueError("Witness belongs to a different broker session")
     prepared = _prepare_activation(root, capital, collect_ledgers=False)
     if "result" in prepared:
         raise ValueError("No source update is pending")
@@ -53,7 +79,6 @@ async def adopt(adoption_id, witness):
     scope = set(request["scope"])
     supported = scope & {"gold-1oz-stage76-margin", "mcl-two-speed-auction-margin"}
     paths = (pointer, root / PORTFOLIO_CAPITAL_STABILITY_PATH, root / TQQQ_GROUP_ADOPTION_PATH)
-    client = IBKRClient(replace(auxiliary_client_config(load_config(), 6589), readonly=True, account_bootstrap=False))
     await client.connect()
     try:
         with quiesced_strategy_scope(prepared["bindings"], scope, account_lock_path=default_account_lock_path(),
@@ -82,7 +107,7 @@ async def adopt(adoption_id, witness):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("adoption_id")
+    p.add_argument("adoption_id", help="capture before switching source, or the exact reviewed adoption ID after switching")
     p.add_argument("witness", type=Path)
     args = p.parse_args()
     os.umask(0o077)
