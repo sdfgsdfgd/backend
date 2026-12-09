@@ -11,6 +11,14 @@ import sys
 import tempfile
 from role import STATE, atomic
 
+# The legacy backend and probe units have settings embedded in these exact files.
+# The software release carries their fingerprints. Enrollment transfers their bytes over SSH.
+PRIVATE_SYSTEM_FILES = {
+    "backend-unit": Path("/etc/systemd/system/backend.service"),
+    "backend-github-auth": Path("/etc/systemd/system/backend.service.d/github-auth.conf"),
+    "node-reachability-env": Path("/etc/q-reachability.env"),
+}
+
 
 def declared():
     lines = subprocess.check_output(["systemctl", "cat", "backend.service"], text=True).splitlines()
@@ -34,9 +42,10 @@ if __name__ == "__main__":
     p.add_argument("action", choices=["list", "send", "receive", "check", "installed"])
     p.add_argument("--name")
     p.add_argument("--fingerprint")
+    p.add_argument("--system-file", action="store_true")
     args = p.parse_args()
     os.umask(0o077)
-    creds = declared()
+    creds = PRIVATE_SYSTEM_FILES if args.system_file else declared()
     record = STATE / "application-credentials.json"
     installed = json.loads(record.read_bytes()) if record.exists() else {}
     if args.action == "list":
@@ -44,11 +53,14 @@ if __name__ == "__main__":
             json.dumps(
                 {
                     n: {"path": str(f), "source_sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
-                    for n, f in creds.items()
+                    for n, f in creds.items() if f.is_file() or not args.system_file
                 }
             )
         )
     elif args.action == "installed":
+        if args.system_file:
+            print(json.dumps({n: hashlib.sha256(f.read_bytes()).hexdigest() for n, f in creds.items() if f.is_file()}))
+            sys.exit(0)
         valid = {}
         for name, entry in installed.items():
             path = creds.get(name)
@@ -64,6 +76,10 @@ if __name__ == "__main__":
         print(json.dumps(valid))
     elif args.action == "check":
         for n, f in creds.items():
+            if args.system_file:
+                if not f.is_file():
+                    raise ValueError("Missing private service configuration: " + n)
+                continue
             subprocess.run(
                 ["systemd-creds", "decrypt", "--name=" + n, str(f), "-"], stdout=subprocess.DEVNULL, check=True
             )
@@ -72,7 +88,7 @@ if __name__ == "__main__":
         ciphertext = path.read_bytes()
         if hashlib.sha256(ciphertext).hexdigest() != args.fingerprint:
             raise ValueError("Source credential rotated. Retry.")
-        plain = subprocess.run(
+        plain = ciphertext if args.system_file else subprocess.run(
             ["systemd-creds", "decrypt", "--name=" + args.name, "-", "-"],
             input=ciphertext,
             stdout=subprocess.PIPE,
@@ -92,6 +108,11 @@ if __name__ == "__main__":
         plain = sys.stdin.buffer.read(size + 1)
         if len(plain) != size:
             raise ValueError("Incomplete credential transfer")
+        if args.system_file:
+            if hashlib.sha256(plain).hexdigest() != args.fingerprint:
+                raise ValueError("Private service configuration changed during transfer")
+            atomic(path, plain, 0o600)
+            sys.exit(0)
         key = (
             "host+tpm2"
             if subprocess.run(["systemd-creds", "has-tpm2"], capture_output=True).returncode == 0
