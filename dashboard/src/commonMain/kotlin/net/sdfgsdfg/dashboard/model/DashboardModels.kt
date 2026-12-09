@@ -2,6 +2,7 @@ package net.sdfgsdfg.dashboard
 
 import androidx.compose.ui.graphics.Color
 import net.sdfgsdfg.data.model.IssueItemDto
+import net.sdfgsdfg.data.model.FleetSnapshotDto
 import net.sdfgsdfg.data.model.IssueSummaryDto
 import net.sdfgsdfg.data.model.OpsSummaryDto
 
@@ -19,7 +20,7 @@ internal enum class DashboardTab(val label: String) {
 internal sealed interface OpsLoadState {
     data object Loading : OpsLoadState
     data class Ready(val summary: OpsSummaryDto) : OpsLoadState
-    data class Failed(val message: String) : OpsLoadState
+    data class Failed(val message: String, val lastFleet: FleetSnapshotDto? = null) : OpsLoadState
 }
 
 internal enum class OpsSocketStatus { CONNECTING, CONNECTED, DISCONNECTED }

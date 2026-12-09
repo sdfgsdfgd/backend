@@ -27,6 +27,25 @@ fun arcanaLayerArtifactName(layer: String) = "arcana-$layer.json"
 data class OpsSummaryDto(
     @SerialName("generated_at_ms") val generatedAtMs: Long,
     val repos: List<RepoHealthDto>,
+    val fleet: FleetSnapshotDto? = null,
+)
+
+@Serializable
+data class FleetSnapshotDto(
+    @SerialName("observed_at_ms") val observedAtMs: Long,
+    val nodes: List<FleetNodeDto>,
+    val stale: Boolean = false,
+)
+
+@Serializable
+data class FleetNodeDto(
+    val id: String,
+    val name: String,
+    val ipv4: String,
+    val primary: Boolean,
+    val online: Boolean,
+    @SerialName("ip_since_ms") val ipSinceMs: Long,
+    @SerialName("ip_changed") val ipChanged: Boolean,
 )
 
 @Serializable

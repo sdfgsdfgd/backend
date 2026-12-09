@@ -33,5 +33,10 @@ kotlin {
             implementation(kotlin("test"))
             implementation(libs.kotlinx.coroutines.test)
         }
+
+        jvmTest.dependencies {
+            implementation("org.jetbrains.compose.ui:ui-test:${libs.versions.compose.version.get()}")
+            implementation(compose.desktop.currentOs)
+        }
     }
 }
