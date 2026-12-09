@@ -956,6 +956,7 @@ if __name__ == "__main__":
     p.add_argument("directory", type=Path)
     p.add_argument("--user", default=os.getenv("SUDO_USER") or "x")
     p.add_argument("--minimum-swap-gib", type=int, default=16)
+    p.add_argument("--compressed", action="store_true", help="Use the measured 8 percent zswap pool for this node")
     args = p.parse_args()
     os.umask(0o077)
     root = args.directory.resolve()
@@ -963,6 +964,18 @@ if __name__ == "__main__":
         reporting_unit(args.user, root)
     elif args.action == "replay-swap":
         replay_swap(args.minimum_swap_gib)
+        if args.compressed:
+            params = Path("/sys/module/zswap/parameters")
+            if not all((params / name).is_file() for name in ("max_pool_percent", "enabled")):
+                raise SystemExit("The running kernel does not expose zswap")
+            config = Path("/etc/tmpfiles.d/backend-fleet-replay-zswap.conf")
+            content = f"w {params}/max_pool_percent - - - - 8\nw {params}/enabled - - - - 1\n"
+            changed = atomic(config, content.encode())
+            if changed or (params / "enabled").read_text().strip() != "Y" or (params / "max_pool_percent").read_text().strip() != "8":
+                run(["systemd-tmpfiles", "--create", str(config)])
+            if (params / "enabled").read_text().strip() != "Y" or (params / "max_pool_percent").read_text().strip() != "8":
+                raise ValueError("The requested compressed swap pool did not activate")
+            print("Verified an 8 percent compressed swap pool for this node and future boots.")
     elif args.action == "caches":
         market_inputs(args.user)
     elif args.action == "build":

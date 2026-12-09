@@ -105,7 +105,8 @@ install)
     python3 "$src/release.py" restore "$release" --user "$user"
     ;;
 replay-swap)
-    exec python3 "$src/release.py" replay-swap . --minimum-swap-gib "${1:?requested total swap in GiB}"
+    minimum=${1:?requested total swap in GiB}; shift
+    exec python3 "$src/release.py" replay-swap . --minimum-swap-gib "$minimum" "$@"
     ;;
 verify|tools|audit|adopt|caches)
     exec python3 "$src/release.py" "$action" "${1:-.}" --user "$user"
