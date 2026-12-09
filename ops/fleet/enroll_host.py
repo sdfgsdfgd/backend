@@ -56,6 +56,8 @@ def git_access(host, repos):
 
 
 def copy_seed(source, directory, target, destination):
+    if source == target and directory == destination:
+        return
     remote(target, "mkdir", "-p", "-m", "700", destination)
     with subprocess.Popen(
         ["ssh", "-o", "BatchMode=yes", source, shlex.join(["tar", "-C", directory, "-cf", "-", "."])],
@@ -70,26 +72,62 @@ def copy_seed(source, directory, target, destination):
             raise SystemExit("Authenticated seed transfer failed")
 
 
-def service_credentials(seed, target):
+def seed_manifest(preferred, release, ingress, pin, members):
+    if not pin:
+        return preferred, remote(preferred, "cat", release + "/release.json", capture=True)
+    if not re.fullmatch("[0-9a-f]{64}", pin):
+        raise ValueError("Invalid software release fingerprint")
+    routes = {member["ssh"]: str(UUID(node)) for node, member in members.items()}
+    hosts = dict.fromkeys([preferred, *routes])
+    for host in hosts:
+        expected_id = routes.get(host, "")
+        check = (
+            'set -eu; if [ -n "$1" ]; then [ "$(cat /run/backend-fleet/node-id)" = "$1" ]; fi; '
+            'for f in config.yml credential.json cloudflared; do test -r "$3/$f"; done; cat "$2/release.json"'
+        )
+        try:
+            read = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5",
+                 host, shlex.join(["sh", "-c", check, "fleet-seed", expected_id, release, ingress])],
+                capture_output=True, timeout=12,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if read.returncode == 0 and hashlib.sha256(read.stdout).hexdigest() == pin:
+            return host, read.stdout
+    raise SystemExit("The pinned software release is unavailable on the selected seed routes")
+
+
+def service_credentials(seed, target, private_files=None):
     tool = ".local/share/backend-fleet/stage/service_credentials.py"
     for host in (seed, target):
         remote(host, "mkdir", "-p", "-m", "700", ".local/share/backend-fleet/stage")
-        subprocess.run(["scp", str(BASE / "service_credentials.py"), host + ":" + tool], check=True)
-    creds = json.loads(remote(seed, "sudo", "-n", "python3", tool, "list", capture=True))
-    installed = json.loads(remote(target, "sudo", "-n", "python3", tool, "installed", capture=True))
-    for name, entry in creds.items():
-        fingerprint = entry["source_sha256"]
+        subprocess.run(["scp", str(BASE / "service_credentials.py"), str(BASE / "role.py"),
+                        host + ":.local/share/backend-fleet/stage/"], check=True)
+    command = ["sudo", "-n", "python3", tool]
+    flags = ["--system-file"] if private_files is not None else []
+    wanted = private_files
+    if wanted is None:
+        listed = json.loads(remote(seed, *command, "list", capture=True))
+        wanted = {name: entry["source_sha256"] for name, entry in listed.items()}
+    installed = json.loads(remote(target, *command, "installed", *flags, capture=True))
+    for name, fingerprint in wanted.items():
         if installed.get(name) == fingerprint:
             continue
-        options = ["--name", name, "--fingerprint", fingerprint]
-        read = shlex.join(["sudo", "-n", "python3", tool, "send", *options])
-        write = shlex.join(["sudo", "-n", "python3", tool, "receive", *options])
+        options = [*flags, "--name", name, "--fingerprint", fingerprint]
+        read = shlex.join([*command, "send", *options])
+        write = shlex.join([*command, "receive", *options])
         with subprocess.Popen(["ssh", "-o", "BatchMode=yes", seed, read], stdout=subprocess.PIPE) as sender:
             receiver = subprocess.run(["ssh", "-o", "BatchMode=yes", target, write], stdin=sender.stdout)
             sender.stdout.close()
             if sender.wait() or receiver.returncode:
-                raise SystemExit("Node-bound application credential provisioning failed")
-    print("Verified", len(creds), "unit-declared application credentials on", target, flush=True)
+                raise SystemExit("Private application configuration transfer failed")
+    if flags and any(installed.get(k) != v for k, v in wanted.items()):
+        remote(target, "sudo", "-n", "systemctl", "daemon-reload")
+    verified = json.loads(remote(target, *command, "installed", *flags, capture=True))
+    if any(verified.get(k) != v for k, v in wanted.items()):
+        raise ValueError("Application configuration did not verify on the enrolled host")
+    print("Verified private application configuration on", target, flush=True)
 
 
 def finish_release(args, stage, release, home):
@@ -168,6 +206,7 @@ def main():
         "--seed", help="Trusted SSH host holding the private service release and dedicated tunnel bundle"
     )
     p.add_argument("--release", help="Absolute release directory on the seed")
+    p.add_argument("--release-sha256", help="Expected SHA-256 of the selected release manifest")
     p.add_argument("--ingress", help="Absolute primary-only ingress bundle directory on the seed")
     p.add_argument("--market", help="Sealed stock market and champion checkpoint on the enrolled seed")
     p.add_argument("--broker-profile",help="Vendor settings bundle for a node with its own provisioned broker credentials")
@@ -204,8 +243,11 @@ def main():
         return
     if not args.name or not args.ssh_host:
         p.error("Supply the node display name and its reachable SSH address")
+    use_mirrors = not any((args.seed, args.release, args.ingress))
     if args.profile.is_file() and not (args.observe or args.adopt or args.membership_only):
         profile = json.loads(args.profile.read_text())
+        if use_mirrors and not args.release_sha256:
+            args.release_sha256 = profile.get("release_sha256")
         for field in ("seed", "release", "ingress", "market", "journals", "broker_profile"):
             if not getattr(args, field):
                 setattr(args, field, profile.get(field))
@@ -301,7 +343,8 @@ def main():
             remote(args.host, "sudo", "-n", stage + "/enroll", "activate", election)
         return
     if args.seed:
-        raw = remote(args.seed, "cat", args.release + "/release.json", capture=True)
+        mirrors = profile["nodes"] if use_mirrors and not (args.market or args.journals or args.broker_profile) else {}
+        args.seed, raw = seed_manifest(args.seed, args.release, args.ingress, args.release_sha256, mirrors)
         manifest = json.loads(raw)
         expected = hashlib.sha256(raw).hexdigest()
         home = remote(args.host, "sh", "-c", 'printf %s "$HOME"', capture=True).decode()
@@ -321,6 +364,8 @@ def main():
             print(
                 f"Verified existing release. Reused {len(report['packages'])} packages, {len(report['units'])} units and {len(report['sources'])} checkouts."
             )
+            if manifest.get("private_system_files"):
+                service_credentials(args.seed, args.host, manifest["private_system_files"])
             finish_release(args, stage, rel, home)
             remote(args.host, "sudo", "-n", stage + "/enroll", "activate", election)
             return
@@ -340,10 +385,20 @@ def main():
             rel,
             capture=True,
         )
-        if cache.decode().split()[:1] != [expected]:
+        reuse = cache.decode().split()[:1] == [expected]
+        if reuse:
+            try:
+                remote(args.host, "python3", stage + "/release.py", "check-files", rel)
+            except subprocess.CalledProcessError:
+                reuse = False
+        if not reuse:
             copy_seed(args.seed, args.release, args.host, rel)
+            if remote(args.host, "sha256sum", rel + "/release.json", capture=True).decode().split()[0] != expected:
+                raise ValueError("Transferred release manifest differs from the selected seed")
         copy_seed(args.seed, args.ingress, args.host, tunnel)
         remote(args.host, "sudo", "-n", "python3", stage + "/ingress.py", "install", tunnel)
+        if manifest.get("private_system_files"):
+            service_credentials(args.seed, args.host, manifest["private_system_files"])
         remote(args.host, "sudo", "-n", stage + "/enroll", "install", rel)
         finish_release(args, stage, rel, home)
         remote(args.host, "sudo", "-n", stage + "/enroll", "activate", election)

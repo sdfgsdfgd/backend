@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import tarfile
 import tempfile
+import time
 
 from role import BASE, STATE, atomic, configure
 
@@ -63,7 +64,31 @@ def checksum(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def capture(out, user):
+def verify_files(src, manifest):
+    for name, expected in manifest["files"].items():
+        if Path(name).name != name or checksum(src / name) != expected:
+            raise ValueError("Release digest mismatch: " + name)
+
+
+def capture_source(project, revision, destination, user):
+    """Package one real Git commit, including its shallow boundary, from any installed checkout."""
+    with tempfile.TemporaryDirectory(prefix="fleet-source-") as dirname:
+        repo = Path(dirname)
+        shutil.chown(repo, user=user)
+        git(user, repo, "init", "--quiet", "--bare", "--initial-branch=release")
+        git(user, repo, "-c", "pack.threads=1", "-c", "pack.windowMemory=32m",
+            "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1",
+            project.as_uri(), revision + ":refs/heads/release")
+        if git(user, repo, "rev-parse", "HEAD") != revision:
+            raise ValueError("Captured Git revision differs from " + str(project))
+        # Only the Git object database and release reference are needed for local fetch.
+        with tarfile.open(destination, "w") as archive:
+            for name in ("HEAD", "config", "objects", "refs", "packed-refs", "shallow"):
+                if (repo / name).exists():
+                    archive.add(repo / name, arcname=name)
+
+
+def capture(out, user, application_data=None):
     account = pwd.getpwnam(user)
     home = Path(account.pw_dir)
     if any(out.iterdir()):
@@ -94,6 +119,13 @@ def capture(out, user):
     manifest["tradebot_timers"] = [
         row.split()[0] for row in timers.splitlines() if row.split() and row.split()[0].startswith("tradebot-")
     ]
+    if not manifest["tradebot_timers"] and not Path("/run/backend-fleet/funded").is_file():
+        saved = STATE / "stock-timers.json"
+        if saved.is_file():
+            intended = load_json(saved)
+            if not isinstance(intended, list) or not all(re.fullmatch(r"tradebot-[a-z0-9-]+\.timer", t) for t in intended):
+                raise ValueError("Invalid enrolled timer inventory")
+            manifest["tradebot_timers"] = intended
     paths = {Path("/") / s for s in SYSTEM_FILES}
     roles = json.loads((BASE / "roles.json").read_text())
     for manager, group in roles.items():
@@ -163,18 +195,8 @@ def capture(out, user):
         remotes = git(user, project, "remote").splitlines()
         remote = git(user, project, "remote", "get-url", "origin") if "origin" in remotes else ""
         match = re.fullmatch(r"(?:git@github.com:|https://github.com/)([\w.-]+/[\w.-]+?)(?:\.git)?", remote)
-        item = {"revision": rev, "github": match[1] if match else None}
-        # A reviewed release may exist only on the seed. Package any revision without a known upstream copy.
-        if not match or rel == "Desktop/kotlin/backend" or not git(
-            user, project, "for-each-ref", "--format=%(refname)", "--contains=" + rev, "refs/remotes/origin/"
-        ):
-            bundle = out / (name + ".bundle")
-            with bundle.open("wb") as stream:
-                run(
-                    ["runuser", "-u", user, "--", "git", "-C", str(project), "bundle", "create", "-", "HEAD"],
-                    stdout=stream,
-                )
-            item["bundle"] = bundle.name
+        item = {"revision": rev, "github": match[1] if match else None, "snapshot": name + ".git.tar"}
+        capture_source(project, rev, out / item["snapshot"], user)
         # Preserve tracked worktree changes as deployed, including the Leo site's local edits.
         diff = run(
             ["runuser", "-u", user, "--", "git", "-C", str(project), "diff", "--binary", "HEAD"],
@@ -185,6 +207,11 @@ def capture(out, user):
             patch.write_bytes(diff)
             item["patch"] = patch.name
         manifest["repos"][rel] = item
+    from service_credentials import PRIVATE_SYSTEM_FILES
+    manifest["private_system_files"] = {
+        name: checksum(path) for name, path in PRIVATE_SYSTEM_FILES.items() if path in paths and path.is_file()
+    }
+    paths.difference_update(PRIVATE_SYSTEM_FILES.values())
     present = sorted(str(p.relative_to("/")) for p in paths if p.exists())
     run(
         [
@@ -202,7 +229,15 @@ def capture(out, user):
         ],
         input=b"\0".join(s.encode() for s in present) + b"\0",
     )
-    capture_data(out)
+    if application_data is None:
+        capture_data(out)
+    else:
+        donor = load_json(application_data / "release.json")
+        for name in ("database.dump", "grafana.db"):
+            shutil.copyfile(application_data / name, out / name)
+            if checksum(out / name) != donor["files"][name]:
+                raise ValueError("Application export changed: " + name)
+        manifest["application_data_receipt_sha256"] = checksum(application_data / "release.json")
     manifest["files"] = {p.name: checksum(p) for p in out.iterdir() if p.is_file()}
     write_manifest = out / "release.json"
     write_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -273,7 +308,18 @@ def checkout_sources(src, user, manifest):
         if existing != item["revision"]:
             if existing and git(user, project, "status", "--porcelain", "--untracked-files=no"):
                 raise SystemExit(f"Preserving local modifications in {project}")
-            if item.get("bundle"):
+            if item.get("snapshot"):
+                archive_name = item["snapshot"]
+                if Path(archive_name).name != archive_name or checksum(src / archive_name) != manifest["files"][archive_name]:
+                    raise ValueError("Source archive digest mismatch for " + rel)
+                with tempfile.TemporaryDirectory(prefix="fleet-checkout-") as dirname:
+                    repo_dir = Path(dirname)
+                    shutil.chown(repo_dir, user=user)
+                    run([*as_user, "tar", "--no-same-owner", "-C", str(repo_dir), "-xf", str(src / archive_name)])
+                    if git(user, repo_dir, "rev-parse", "HEAD") != item["revision"]:
+                        raise ValueError("Unexpected release commit for " + rel)
+                    git(user, project, "fetch", "--quiet", "--no-tags", "--update-shallow", repo_dir.as_uri(), "HEAD")
+            elif item.get("bundle"):
                 git(user, project, "fetch", "--quiet", source, "HEAD")
             else:
                 git(user, project, "fetch", "--quiet", "--depth=1", source, item["revision"])
@@ -299,9 +345,7 @@ def install(src, user, manifest):
         raise SystemExit("Stage a release while this node is standby")
     if subprocess.run(["systemctl", "is-active", "--quiet", "backend.service"]).returncode == 0:
         raise SystemExit("Use in-place adoption for an existing running backend")
-    for name, expected in manifest["files"].items():
-        if Path(name).name != name or checksum(src / name) != expected:
-            raise ValueError("Release digest mismatch: " + name)
+    verify_files(src, manifest)
     sync_sources(src, user, manifest)
     # GNU tar creates unnamed parent directories as root. Service-user checkouts,
     # Node runtimes and launchers must remain traversable after a fresh rollout or retry.
@@ -806,6 +850,10 @@ def verify_release(src, user):
         raise SystemExit("Application release has not been staged")
     data = load_json(STATE / "data.json")
     manifest = load_json(src / "release.json")
+    from service_credentials import PRIVATE_SYSTEM_FILES
+    for name, expected in manifest.get("private_system_files", {}).items():
+        if checksum(PRIVATE_SYSTEM_FILES[name]) != expected:
+            raise ValueError("Private service configuration differs from this release: " + name)
     if (
         data.get("postgres") != manifest["files"]["database.dump"]
         or data.get("grafana") != manifest["files"]["grafana.db"]
@@ -955,6 +1003,8 @@ if __name__ == "__main__":
         "action",
         choices=[
             "capture",
+            "capture-data",
+            "check-files",
             "install",
             "sources",
             "restore",
@@ -970,6 +1020,7 @@ if __name__ == "__main__":
     )
     p.add_argument("directory", type=Path)
     p.add_argument("--user", default=os.getenv("SUDO_USER") or "x")
+    p.add_argument("--application-data-from", type=Path, help="Use the sealed PostgreSQL and Grafana exports from the serving node")
     p.add_argument("--minimum-swap-gib", type=int, default=16)
     p.add_argument("--compressed", action="store_true", help="Use the measured 8 percent zswap pool for this node")
     args = p.parse_args()
@@ -1024,14 +1075,26 @@ if __name__ == "__main__":
                 ).encode(),
                 0o600,
             )
-    elif args.action == "capture":
+    elif args.action in ("capture", "capture-data"):
         if not root.exists() and root.is_relative_to(Path(pwd.getpwnam(args.user).pw_dir)):
             run(["runuser", "-u", args.user, "--", "mkdir", "-p", "-m", "700", str(root)])
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        capture(root, args.user)
+        if args.action == "capture":
+            capture(root, args.user, args.application_data_from)
+        else:
+            if any(root.iterdir()):
+                raise SystemExit("Use a new application export directory")
+            capture_data(root)
+            atomic(root / "release.json", json.dumps({"captured_at": time.time(), "files": {
+                name: checksum(root / name) for name in ("database.dump", "grafana.db")
+            }}).encode(), 0o600)
+            for file in root.iterdir():
+                shutil.chown(file, user=args.user)
     else:
         manifest = json.loads((root / "release.json").read_text())
-        if args.action == "sources":
+        if args.action == "check-files":
+            verify_files(root, manifest)
+        elif args.action == "sources":
             sync_sources(root, args.user, manifest)
             python_environments(args.user)
         elif args.action == "restore":
