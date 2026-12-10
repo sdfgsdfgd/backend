@@ -76,7 +76,7 @@ internal class SimpleReverseProxy(
         val suspicion = detectSuspicious(rawQuery, ua)
         val suspiciousReason = suspicion?.first
         val suspiciousSeverity = suspicion?.second
-        val trusted = isOwnerNetworkIp(remote)
+        val trusted = if (matchedRule == "grafana") isGrafanaViewerIp(remote) else isOwnerNetworkIp(remote)
         val disposition = if (trusted) IpDisposition.ALLOW else requestEvents.disposition(remote)
         val allowlisted = disposition == IpDisposition.ALLOW
         if (disposition == IpDisposition.BLOCK) {
@@ -266,7 +266,7 @@ internal class SimpleReverseProxy(
                     append("X-Forwarded-Host", call.request.host())
                     append("X-Forwarded-Proto", if (call.request.origin.scheme == "https") "https" else "http")
                     append("X-Forwarded-For", remote)
-                    if (matchedRule == "grafana" && isGrafanaViewerIp(remote)) {
+                    if (matchedRule == "grafana" && trusted) {
                         append("X-WEBAUTH-USER", "x")
                     }
                 }
