@@ -1,4 +1,5 @@
-const ttl = 15_000;
+const heartbeatMs = 20_000;
+const ttl = 2 * heartbeatMs;
 const ok = (data, status = 200) => Response.json(data, {status, headers: {"Cache-Control": "no-store"}});
 const fail = (status, message) => { throw Object.assign(new Error(message), {status}); };
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -70,6 +71,7 @@ export class Fleet {
         if (action === "snapshot" && admin) return ok(snapshot(state, now));
         if (action === "remove" && admin) {
             if (state.owner === b.id && now < state.expires) fail(409, "stop the incumbent before removing it");
+            if (state.lastOwner === b.id) state.lastOwner = null;
             delete state.nodes[b.id]; await save(); return ok({removed:true});
         }
         if (!idPattern.test(b.id)) fail(400, "invalid node id");
@@ -91,7 +93,9 @@ export class Fleet {
         }
         if (!node || node.auth !== auth) fail(403, "unknown node");
         if (action === "release") {
-            if (state.owner === b.id && state.term === b.term) { state.expires = 0; state.owner = null; await save(); }
+            if (state.lastOwner === b.id && state.term === b.term) {
+                state.expires = 0; state.owner = state.lastOwner = null; await save();
+            }
             return ok({released:true});
         }
         if (action !== "beat") fail(404, "unknown operation");
@@ -99,7 +103,15 @@ export class Fleet {
         if (node.ipv4 !== ip) { node.ipv4 = ip; node.since = now; node.changed = true; }
         node.seen = now;
         if (state.expires <= now) state.owner = null;
-        if (node.eligible && b.ready === true && (state.owner === b.id || (!state.owner && b.claim === true))) {
+        // A planned withdrawal is reported only after the local public workloads have stopped.
+        if (b.withdrawn === true && b.ready === false && state.lastOwner === b.id && b.checked_term === state.term) {
+            state.expires = 0; state.owner = state.lastOwner = null;
+        }
+        const former = state.nodes[state.lastOwner];
+        const confirmedDown = former && now - former.seen >= ttl &&
+            b.checked_owner === former.id && b.checked_term === state.term;
+        const mayClaim = !state.owner && b.claim === true && (!former || former.id === b.id || confirmedDown);
+        if (node.eligible && b.ready === true && (state.owner === b.id || mayClaim)) {
             if (!state.owner) { state.term++; state.owner = b.id; state.lastOwner = b.id; }
             state.expires = now + ttl;
         }
@@ -107,7 +119,7 @@ export class Fleet {
         const peers = Object.values(state.nodes).filter(n => n.id !== b.id).map(n => ({
             id:n.id,name:n.name,ssh_host:n.ssh_host,ssh_user:n.ssh_user,login_key:n.login_key,host_key:n.host_key}));
         return ok({snapshot:snapshot(state,now),peers,owner:state.owner,last_owner:state.lastOwner || null,
-            term:state.term,remaining_ms:Math.max(0,state.expires-now)});
+            term:state.term,heartbeat_ms:heartbeatMs,remaining_ms:Math.max(0,state.expires-now)});
     }
 }
 

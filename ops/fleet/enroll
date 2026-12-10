@@ -7,7 +7,6 @@ user=${FLEET_USER:-${SUDO_USER:-x}}
 dest=/usr/local/lib/backend-fleet
 if [[ $EUID != 0 ]]; then exec sudo FLEET_USER="$user" "$0" "$action" "$@"; fi
 getent passwd "$user" >/dev/null
-broker_packages=(python3-pyatspi python3-xlib libatk-wrapper-java-jni at-spi2-core xdotool xclip imagemagick tesseract-ocr tesseract-ocr-eng)
 
 # Logback opens its rolling file as the service user. Preserve a working site's directory permissions.
 if [[ $action == install || $action == configure-installed || ( $action == prepare && -f /var/lib/backend-fleet/staged.json ) ]]; then
@@ -21,26 +20,19 @@ install_tools() {
     install -d -m755 "$dest" /run/backend-fleet
     install -d -m700 /var/lib/backend-fleet
     watcher_changed=0
-    for f in node.py role.py roles.json; do cmp -s "$src/$f" "$dest/$f" || watcher_changed=1; done
+    local files=(services.py roles.json node.py)
+    for f in "${files[@]}"; do cmp -s "$src/$f" "$dest/$f" || watcher_changed=1; done
+    if [[ ! -f /run/backend-fleet/broker-session && ! -f /run/backend-fleet/funded ]]; then
+        install -C -m755 "$src/browser-session" "$dest/browser-session"
+    fi
     cmp -s "$src/fleet-node.service" /etc/systemd/system/fleet-node.service || watcher_changed=1
-    for file in node.py role.py roles.json broker_handover.py broker_adoption.py broker_warm.py gateway_profile.py; do
+    for file in "${files[@]}"; do
         install -C -m644 "$src/$file" "$dest/$file"
     done
-    install -C -m755 "$src/browser-session" "$dest/browser-session"
     install -C -m644 "$src/fleet-node.service" /etc/systemd/system/fleet-node.service
 }
 
 case "$action" in
-broker-packages)
-    missing=()
-    for pkg in "${broker_packages[@]}"; do
-        if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then missing+=("$pkg"); fi
-    done
-    if ((${#missing[@]})); then
-        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${missing[@]}"
-    fi
-    /usr/bin/python3 -c 'import pyatspi, Xlib.display'
-    ;;
 packages)
     # This stage is for a fresh node. Adoption of an existing active host uses prepare --observe.
     if systemctl is-active --quiet backend.service; then
@@ -49,7 +41,7 @@ packages)
     install_tools
     loginctl enable-linger "$user"
     systemctl start "user@$(id -u "$user").service"
-    python3 "$dest/role.py" configure --user "$user"
+    python3 "$dest/services.py" configure --user "$user"
     . /etc/os-release
     install -d -m755 /etc/apt/keyrings
     if ! dpkg-query -W -f='${db:Status-Abbrev}' postgresql-17 2>/dev/null | grep -q '^ii'; then
@@ -66,11 +58,8 @@ packages)
     fi
     export DEBIAN_FRONTEND=noninteractive
     need=()
-    for pkg in "${broker_packages[@]}"; do
-        if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then need+=("$pkg"); fi
-    done
     if ! env PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v node' >/dev/null; then need+=(nodejs); fi
-    for pkg in git gh curl rsync openssh-server xvfb xauth x11-utils openbox python3-venv python3-dev build-essential g++ cmake pkg-config libssl-dev libffi-dev openjdk-21-jdk-headless postgresql-17 prometheus prometheus-node-exporter prometheus-process-exporter ripgrep netcat-openbsd dnsutils iputils-ping unzip; do
+    for pkg in git gh curl rsync openssh-server xvfb xauth x11-utils openbox python3-venv python3-dev build-essential g++ cmake pkg-config libssl-dev libffi-dev openjdk-21-jdk-headless postgresql-17 prometheus prometheus-node-exporter prometheus-process-exporter ripgrep netcat-openbsd dnsutils iputils-ping unzip python3-pyatspi python3-xlib libatk-wrapper-java-jni at-spi2-core xdotool xclip imagemagick tesseract-ocr tesseract-ocr-eng; do
         if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then need+=("$pkg"); fi
     done
     if [[ $(dpkg-query -W -f='${Version}' grafana 2>/dev/null || true) != 12.3.3 ]]; then need+=(grafana=12.3.3); fi
@@ -82,7 +71,7 @@ packages)
     ;;
 prepare)
     if [[ -f /run/backend-fleet/broker-session || -f /run/backend-fleet/funded ]]; then
-        exec python3 "$dest/node.py" prepare --user "$user" "$@" --observe
+        set -- "$@" --observe
     fi
     install_tools
     python3 "$dest/node.py" prepare --user "$user" "$@"
@@ -117,7 +106,7 @@ replay-swap)
     minimum=${1:?requested total swap in GiB}; shift
     exec python3 "$src/release.py" replay-swap . --minimum-swap-gib "$minimum" "$@"
     ;;
-verify|tools|audit|adopt|caches|monitoring|configure-installed)
+verify|tools|audit|adopt|monitoring|configure-installed)
     exec python3 "$src/release.py" "$action" "${1:-.}" --user "$user"
     ;;
 join|identity|status|activate)

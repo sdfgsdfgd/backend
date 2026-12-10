@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from urllib.parse import urlsplit
 
-from role import RUN, STATE
+from services import RUN, STATE
 
 PREFIX = Path(".local/share/tradebot/venv")
 ARCHIVE = "tradebot-python.tar.gz"
@@ -66,31 +66,11 @@ def inventory(env):
     return {"interpreter_sha256": checksum(interpreter), "packages": packages, "files": files}
 
 
-def check_commissioning(home, image):
-    receipt = home / "Desktop/py/tradebot/db/calibration/active_strategy_integrity.json"
-    if not receipt.is_file():
-        return
-    trusted = json.loads(receipt.read_bytes())["coverage"]["python"]
-    if image["interpreter_sha256"] != trusted["sha256"]:
-        raise ValueError("Tradebot interpreter differs from its commissioning receipt")
-    versions = {name.lower().replace("_", "-"): v for name, v in image["packages"].items()}
-    for name, package in trusted["packages"].items():
-        if versions.get(name.lower().replace("_", "-")) != package["version"]:
-            raise ValueError("Tradebot distribution differs from its receipt: " + name)
-        for path, digest in package["files"].items():
-            value = image["files"].get(Path(path).relative_to(home / PREFIX).as_posix(), "")
-            if value.partition(":")[2] != digest:
-                raise ValueError("Tradebot software differs from its receipt: " + path)
-
-
 def capture(out, home):
     env = home / PREFIX
-    receipt = home / "Desktop/py/tradebot/db/calibration/active_strategy_integrity.json"
-    if not receipt.exists():
-        # An enrolled standby can reseed the software it previously verified.
-        stage = STATE / "staged.json"
-        if not stage.is_file():
-            return
+    stage = STATE / "staged.json"
+    if stage.is_file():
+        # A standby can reseed its pinned software without consulting application data.
         previous = json.loads(stage.read_bytes())
         source = Path(previous["source"])
         if checksum(source / "release.json") != previous["release_sha256"]:
@@ -106,7 +86,6 @@ def capture(out, home):
             shutil.copyfile(source / name, out / name)
         return
     image = inventory(env)
-    check_commissioning(home, image)
     subprocess.run(["tar", "-C", str(env), "--hard-dereference", "--no-recursion", "-czf", str(out / ARCHIVE),
                     "--null", "-T", "-"], input=b"\0".join(os.fsencode(n) for n in image["files"]) + b"\0", check=True)
     (out / INDEX).write_text(json.dumps(image, sort_keys=True) + "\n")
@@ -119,7 +98,6 @@ def install(src, user, manifest):
         if checksum(src / name) != manifest["files"][name]:
             raise ValueError("Python software digest mismatch: " + name)
     image = json.loads((src / INDEX).read_bytes())
-    check_commissioning(home, image)
     with (STATE / "python-install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if ((STATE / "native-trading.json").exists()

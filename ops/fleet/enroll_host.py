@@ -11,7 +11,7 @@ import re
 from uuid import UUID
 
 from node import api
-from role import atomic
+from services import atomic
 
 BASE = Path(__file__).resolve().parent
 
@@ -102,7 +102,7 @@ def service_credentials(seed, target, private_files=None):
     tool = ".local/share/backend-fleet/stage/service_credentials.py"
     for host in (seed, target):
         remote(host, "mkdir", "-p", "-m", "700", ".local/share/backend-fleet/stage")
-        subprocess.run(["scp", str(BASE / "service_credentials.py"), str(BASE / "role.py"),
+        subprocess.run(["scp", str(BASE / "service_credentials.py"), str(BASE / "services.py"),
                         host + ":.local/share/backend-fleet/stage/"], check=True)
     command = ["sudo", "-n", "python3", tool]
     flags = ["--system-file"] if private_files is not None else []
@@ -130,62 +130,6 @@ def service_credentials(seed, target, private_files=None):
     print("Verified private application configuration on", target, flush=True)
 
 
-def finish_release(args, stage, release, home):
-    service_credentials(args.seed, args.host)
-    for kind, directory in [("market", args.market), *(("journals", d) for d in args.journals or [])]:
-        if not directory:
-            continue
-        if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", directory) or ".." in Path(directory).parts:
-            raise ValueError("Invalid seed directory")
-        name = kind + ".json"
-        digest = remote(args.seed, "sha256sum", directory + "/" + name, capture=True).split()[0]
-        dest = home + "/.local/share/backend-fleet/" + kind + "/" + Path(directory).name
-        stat = remote(
-            args.host, "sh", "-c", 'test ! -f "$1" || sha256sum "$1"', "seed", dest + "/" + name, capture=True
-        )
-        if stat.split()[:1] != [digest]:
-            peer = str(
-                UUID(remote(args.seed, "cat", "/run/backend-fleet/node-id", capture=True).decode().strip())
-            )
-            remote(args.host, "mkdir", "-p", "-m", "700", dest)
-            remote(
-                args.host,
-                "rsync",
-                "-az",
-                "--compress-choice=zstd",
-                "--partial",
-                "--timeout=180",
-                "fleet-" + peer + ":" + directory + "/",
-                dest + "/",
-            )
-        if remote(args.host, "sha256sum", dest + "/" + name, capture=True).split()[0] != digest:
-            raise ValueError("Seed manifest mismatch")
-        remote(args.host, "python3", stage + "/tradebot_data.py", "seed", dest)
-    remote(args.host, "sudo", "-n", stage + "/enroll", "caches")
-    present = remote(
-        args.host,
-        "sh",
-        "-c",
-        "if sudo -n test -d /etc/backend-fleet/broker-credentials/current; then echo yes; fi",
-        capture=True,
-    )
-    if present.strip() == b"yes":
-        remote(args.host, "sudo", "-n", "python3", stage + "/broker_credentials.py", "check")
-        remote(args.host, "sudo", "-n", "python3", stage + "/broker_credentials.py", "configure")
-        if args.broker_profile:
-            directory=args.broker_profile
-            if not re.fullmatch(r"/[a-zA-Z0-9_./-]+",directory) or ".." in Path(directory).parts:
-                raise ValueError("Invalid private broker profile directory")
-            dest=home+"/.local/share/backend-fleet/gateway-profile/"+Path(directory).name
-            peer=str(UUID(remote(args.seed,"cat","/run/backend-fleet/node-id",capture=True).decode().strip()))
-            remote(args.host,"mkdir","-p","-m","700",dest)
-            names=("profile.json","jts.ini","ibg.xml","ibgateway.vmoptions","expected-effective.json")
-            remote(args.host,"rsync","-a","--files-from=-","fleet-"+peer+":"+directory+"/",dest+"/",
-                   input=("\n".join(names)+"\n").encode())
-            remote(args.host,"python3",stage+"/gateway_profile.py","install",dest)
-    remote(args.host, "sudo", "-n", stage + "/enroll", "verify", release)
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("host", help="Existing verified SSH alias")
@@ -208,19 +152,11 @@ def main():
     p.add_argument("--release", help="Absolute release directory on the seed")
     p.add_argument("--release-sha256", help="Expected SHA-256 of the selected release manifest")
     p.add_argument("--ingress", help="Absolute primary-only ingress bundle directory on the seed")
-    p.add_argument("--market", help="Sealed stock market and champion checkpoint on the enrolled seed")
-    p.add_argument("--broker-profile",help="Vendor settings bundle for a node with its own provisioned broker credentials")
-    p.add_argument("--journals", nargs="+", help="Sealed operating history on the enrolled seed")
     p.add_argument("--ops-peer", help="Optional existing private Ops peer endpoint")
     p.add_argument(
         "--application-credentials-from",
         metavar="SEED",
         help="Re-encrypt this backend's declared service credentials",
-    )
-    p.add_argument(
-        "--commissioned-broker",
-        action="store_true",
-        help="Record an already commissioned and broker-verified node as the finance fallback",
     )
     args = p.parse_args()
     if args.replay_swap_gib is not None and not 1 <= args.replay_swap_gib <= 128:
@@ -229,24 +165,12 @@ def main():
         return git_access(args.host, args.git_access)
     if args.application_credentials_from:
         return service_credentials(args.application_credentials_from, args.host)
-    if args.commissioned_broker:
-        client = Path.home() / ".config/backend-fleet/client.json"
-        with client.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            profile = json.loads(client.read_bytes())
-            owner = remote(args.host, "cat", "/run/backend-fleet/broker-owner", capture=True).decode().strip()
-            if profile["nodes"].get(owner, {}).get("ssh") != args.host:
-                raise SystemExit("The broker receipt does not match this enrolled SSH route")
-            profile["commissioned_broker"] = owner
-            atomic(client, json.dumps(profile, sort_keys=True).encode(), 0o600)
-        print("Verified the commissioned broker route on", args.host)
-        return
     use_mirrors = not any((args.seed, args.release, args.ingress))
     if args.profile.is_file() and not (args.observe or args.adopt or args.membership_only):
         profile = json.loads(args.profile.read_text())
         if use_mirrors and not args.release_sha256:
             args.release_sha256 = profile.get("release_sha256")
-        for field in ("seed", "release", "ingress", "market", "journals", "broker_profile"):
+        for field in ("seed", "release", "ingress"):
             if not getattr(args, field):
                 setattr(args, field, profile.get(field))
     if any((args.seed, args.release, args.ingress)) and not all((args.seed, args.release, args.ingress)):
@@ -352,7 +276,7 @@ def main():
             remote(args.host, "sudo", "-n", stage + "/enroll", "activate", election)
         return
     if args.seed:
-        mirrors = profile["nodes"] if use_mirrors and not (args.market or args.journals or args.broker_profile) else {}
+        mirrors = profile["nodes"] if use_mirrors else {}
         args.seed, raw = seed_manifest(args.seed, args.release, args.ingress, args.release_sha256, mirrors)
         manifest = json.loads(raw)
         expected = hashlib.sha256(raw).hexdigest()
@@ -370,47 +294,46 @@ def main():
             print("Verified the serving installation in place.")
             return
         remote(args.host, "sudo", "-n", stage + "/enroll", "activate", "standby", "--if-idle")
-        if report.get("release_sha256") == expected and not report.get("configuration_drift"):
+        installed = report.get("release_sha256") == expected and not report.get("configuration_drift")
+        if installed:
             print(
                 f"Verified existing release. Reused {len(report['packages'])} packages, {len(report['units'])} units and {len(report['sources'])} checkouts."
             )
-            if manifest.get("private_system_files"):
-                service_credentials(args.seed, args.host, manifest["private_system_files"])
-            finish_release(args, stage, rel, home)
-            remote(args.host, "sudo", "-n", stage + "/enroll", "activate", election)
-            return
-        repos = [r["github"] for r in manifest["repos"].values() if r.get("github")]
-        if not all(re.fullmatch(r"[\w.-]+/[\w.-]+", r) for r in repos):
-            raise ValueError("Invalid GitHub repository in release")
-        git_access(args.host, repos)
-        remote(args.host, "sudo", "-n", stage + "/enroll", "packages")
-        remote(args.host, "sudo", "-n", stage + "/enroll", "logs-packages")
-        tunnel = home + "/.local/share/backend-fleet/ingress"
-        cache = remote(
-            args.host,
-            "sh",
-            "-c",
-            'if [ -f "$1/release.json" ]; then sha256sum "$1/release.json"; fi',
-            "fleet-release",
-            rel,
-            capture=True,
-        )
-        reuse = cache.decode().split()[:1] == [expected]
-        if reuse:
-            try:
-                remote(args.host, "python3", stage + "/release.py", "check-files", rel)
-            except subprocess.CalledProcessError:
-                reuse = False
-        if not reuse:
-            copy_seed(args.seed, args.release, args.host, rel)
-            if remote(args.host, "sha256sum", rel + "/release.json", capture=True).decode().split()[0] != expected:
-                raise ValueError("Transferred release manifest differs from the selected seed")
-        copy_seed(args.seed, args.ingress, args.host, tunnel)
-        remote(args.host, "sudo", "-n", "python3", stage + "/ingress.py", "install", tunnel)
+        else:
+            repos = [r["github"] for r in manifest["repos"].values() if r.get("github")]
+            if not all(re.fullmatch(r"[\w.-]+/[\w.-]+", r) for r in repos):
+                raise ValueError("Invalid GitHub repository in release")
+            git_access(args.host, repos)
+            remote(args.host, "sudo", "-n", stage + "/enroll", "packages")
+            remote(args.host, "sudo", "-n", stage + "/enroll", "logs-packages")
+            tunnel = home + "/.local/share/backend-fleet/ingress"
+            cache = remote(
+                args.host,
+                "sh",
+                "-c",
+                'if [ -f "$1/release.json" ]; then sha256sum "$1/release.json"; fi',
+                "fleet-release",
+                rel,
+                capture=True,
+            )
+            reuse = cache.decode().split()[:1] == [expected]
+            if reuse:
+                try:
+                    remote(args.host, "python3", stage + "/release.py", "check-files", rel)
+                except subprocess.CalledProcessError:
+                    reuse = False
+            if not reuse:
+                copy_seed(args.seed, args.release, args.host, rel)
+                if remote(args.host, "sha256sum", rel + "/release.json", capture=True).decode().split()[0] != expected:
+                    raise ValueError("Transferred release manifest differs from the selected seed")
+            copy_seed(args.seed, args.ingress, args.host, tunnel)
+            remote(args.host, "sudo", "-n", "python3", stage + "/ingress.py", "install", tunnel)
         if manifest.get("private_system_files"):
             service_credentials(args.seed, args.host, manifest["private_system_files"])
-        remote(args.host, "sudo", "-n", stage + "/enroll", "install", rel)
-        finish_release(args, stage, rel, home)
+        if not installed:
+            remote(args.host, "sudo", "-n", stage + "/enroll", "install", rel)
+        service_credentials(args.seed, args.host)
+        remote(args.host, "sudo", "-n", stage + "/enroll", "verify", rel)
         remote(args.host, "sudo", "-n", stage + "/enroll", "activate", election)
 
 

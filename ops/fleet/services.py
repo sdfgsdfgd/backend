@@ -59,12 +59,14 @@ def configure(user):
     trading_gate = f"ConditionPathExists=|{RUN}/primary\nConditionPathExists=|{RUN}/trading-delegated\n"
     for manager, group in roles.items():
         root = Path("/etc/systemd") / manager
+        session = set(group.get("session", []))
         if manager == "user" and not native_trading and (STATE / "stock-timers.json").is_file():
             timers = json.loads((STATE / "stock-timers.json").read_text())
             if not all(re.fullmatch(r"tradebot-[a-z0-9-]+\.timer", t) for t in timers):
                 raise ValueError("Invalid stock timer")
             group["start"] += timers
-        for name in group["start"] + group["guard"] + group["funded"]:
+            session.update(timers)
+        for name in dict.fromkeys(group["start"] + group["guard"] + group["funded"] + list(group.get("session", []))):
             if native_trading and name.startswith("tradebot-"):
                 continue
             condition = (
@@ -73,30 +75,13 @@ def configure(user):
                 else f"ConditionPathExists={RUN}/primary\n"
             )
             gate = "[Unit]\nPartOf=" + TARGET + "\n" + condition
-            if name in group["funded"]:
-                # These stock control targets have no workloads. Preflight reads their active state.
-                marker = (
-                    "broker-session"
-                    if name in ("tradebot-gold-trading.target", "tradebot-mcl-trading.target")
-                    else "funded"
-                )
-                gate += f"ConditionPathExists={RUN}/{marker}\n"
+            if name in session:
+                gate += f"ConditionPathExists={RUN}/broker-session\n"
+            elif name in group["funded"]:
+                gate += f"ConditionPathExists={RUN}/funded\n"
             if manager == "system" and name == "backend.service":
                 gate += "After=postgresql@17-main.service\nRequires=postgresql@17-main.service\n[Service]\nEnvironmentFile=-/etc/backend-fleet/node.env\n"
             atomic(root / (name + ".d") / "92-backend-fleet.conf", gate.encode())
-        if manager == "user" and not native_trading:
-            # More specific units shadow the prefix drop-in of the same name.
-            # Authentication and read-only preflight precede funding.
-            for name in (
-                "tradebot-ib-gateway",
-                "tradebot-ib-gateway-login",
-                "tradebot-ib-gateway-ensure",
-                "tradebot-ib-preflight",
-            ):
-                gate = (
-                    f"[Unit]\nPartOf={TARGET}\n" + trading_gate + f"ConditionPathExists={RUN}/broker-session\n"
-                )
-                atomic(root / (name + ".service.d") / "92-backend-fleet.conf", gate.encode())
         target = (
             "[Unit]\nDescription=Fleet primary workloads\nConditionPathExists=/run/backend-fleet/primary\nWants="
             + " ".join(group["start"])
@@ -141,47 +126,18 @@ def change(user, active):
         if gate.exists():
             return
         atomic(gate, b"primary\n")
-        for manager in ("system", "user"):
-            ctl(user, manager, "start", "--no-block", TARGET)
+        try:
+            for manager in ("system", "user"):
+                ctl(user, manager, "start", "--no-block", TARGET)
+        except subprocess.SubprocessError:
+            change(user, False)
+            raise
     else:
-        gate.unlink(missing_ok=True)
-        (RUN / "ingress-ready").unlink(missing_ok=True)
-        (RUN / "funded").unlink(missing_ok=True)
-        (RUN / "broker-session").unlink(missing_ok=True)
-        broker_owner(user)
+        for marker in ("primary", "ingress-ready", "funded", "broker-session", "broker-owner"):
+            (RUN / marker).unlink(missing_ok=True)
         # Stopping the target propagates to its PartOf members, including timer-activated services.
         for manager in ("user", "system"):
             ctl(user, manager, "stop", "--no-block", TARGET)
-
-
-def broker_owner(user):
-    """Expose an owner only while the designated runtime has a fresh native broker receipt."""
-    marker = RUN / "broker-owner"
-    commissioned = not Path("/etc/backend-fleet-broker-fenced").exists() and (
-        (STATE / "native-trading.json").is_file()
-        or (RUN / "funded").is_file()
-        and any((RUN / n).is_file() for n in ("primary", "trading-delegated"))
-    )
-    if commissioned:
-        receipt = Path("/run/user") / str(pwd.getpwnam(user).pw_uid) / "tradebot-ib-preflight.json"
-        try:
-            facts = json.loads(receipt.read_bytes())["facts"]
-            supervisor = receipt.with_name("tradebot-ib-gateway-ensure-state.json")
-            connection = json.loads(supervisor.read_bytes())
-            if (
-                0 <= time.time() - receipt.stat().st_mtime < 360
-                and 0 <= time.time() - supervisor.stat().st_mtime < 180
-                and connection.get("broker_connected")
-                and connection.get("api_authenticated")
-                and facts["gateway"]["expected_account_returned"]
-                and facts["broker"]["positions_fresh"]
-                and facts["broker"]["open_orders_fresh"]
-            ):
-                atomic(marker, (RUN / "node-id").read_bytes())
-                return
-        except (OSError, ValueError, KeyError):
-            pass
-    marker.unlink(missing_ok=True)
 
 
 def loaded(user, manager):
@@ -212,7 +168,7 @@ def loaded(user, manager):
         line.split()[0] for line in subprocess.check_output(command, text=True).splitlines() if line.strip()
     }
     groups = json.loads((BASE / "roles.json").read_text())[manager]
-    names = set(groups["guard"] + groups["funded"] + groups["start"])
+    names = {name for units in groups.values() for name in units}
     return sorted(
         n
         for n in units
@@ -233,7 +189,9 @@ def quiesce(user, checkpoint=None):
     if (STATE / "native-trading.json").exists():
         retained.update(n for units in old.values() for n in units if n.startswith("tradebot-"))
     # Freeze before stopping timers so pending activations cannot start a funded service.
-    configure(user)
+    config = STATE / "config.json"
+    if not config.is_file() or not json.loads(config.read_bytes()).get("managed"):
+        configure(user)
     (RUN / "funded").unlink(missing_ok=True)
     (RUN / "primary").unlink(missing_ok=True)
     (RUN / "ingress-ready").unlink(missing_ok=True)
@@ -270,42 +228,17 @@ def quiesce(user, checkpoint=None):
     print("Service handover receipt:", path, flush=True)
 
 
-def preserve_native_trading(user):
-    """Keep the separately commissioned broker owner on its audited stock unit definitions."""
-    active = loaded(user, "user")
-    triggers = [n for n in active if n.startswith("tradebot-") and n.endswith((".timer", ".path", ".target"))]
-    if triggers:
-        ctl(user, "user", "stop", *triggers)
-    for root in [Path("/etc/systemd/system"), Path("/etc/systemd/user")]:
-        for f in root.glob("tradebot-*.d/92-backend-fleet.conf"):
-            content = f.read_text()
-            if "PartOf=" + TARGET not in content or "ConditionPathExists=/run/backend-fleet/" not in content:
-                raise ValueError("Unrecognized drop-in: " + str(f))
-            f.unlink()
-    atomic(
-        STATE / "native-trading.json",
-        json.dumps({"service_account": user, "authority": "existing commissioned broker owner"}).encode(),
-        0o600,
-    )
-    configure(user)
-    print("Native Tradebot definitions restored. No execution unit was started.")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
-        choices=["configure", "stop", "quiesce", "inventory", "preserve-native-trading", "broker-owner"],
+        choices=["configure", "stop", "quiesce", "inventory"],
     )
     parser.add_argument("--user")
     parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
     username = args.user or json.loads((STATE / "config.json").read_text())["user"]
-    if args.action == "broker-owner":
-        broker_owner(username)
-    elif args.action == "preserve-native-trading":
-        preserve_native_trading(username)
-    elif args.action == "configure":
+    if args.action == "configure":
         configure(username)
     elif args.action == "quiesce":
         quiesce(username, args.checkpoint)

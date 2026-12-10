@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from role import STATE, atomic
+from services import STATE, atomic
 
 # The legacy backend and probe units have settings embedded in these exact files.
 # The software release carries their fingerprints. Enrollment transfers their bytes over SSH.

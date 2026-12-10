@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from role import BASE, RUN, STATE, atomic, broker_owner, change, configure
+from services import BASE, RUN, STATE, atomic, change, configure
 
 CONFIG = STATE / "config.json"
 IDENTITY = STATE / "identity.json"
@@ -247,9 +247,9 @@ def notify(message):
 
 
 def peer_status(user, peer):
-    command = "cat /run/backend-fleet/node-id && if [ -f /run/backend-fleet/primary ] || systemctl --quiet is-active backend.service; then echo serving; else echo standby; fi"
+    # The pinned SSH host key identifies the machine even when its applications are stopped.
     try:
-        result = as_user(
+        as_user(
             user,
             [
                 "ssh",
@@ -261,16 +261,21 @@ def peer_status(user, peer):
                 "-o",
                 "ConnectionAttempts=1",
                 "fleet-" + str(uuid.UUID(peer)),
-                command,
+                "true",
             ],
             capture_output=True,
             text=True,
             timeout=12,
         )
-        lines = result.stdout.splitlines()
-        return {"reachable": bool(lines and lines[0] == peer), "serving": lines[1:] == ["serving"]}
-    except (ValueError, OSError, subprocess.SubprocessError):
-        return {"reachable": False, "serving": False}
+        return {"reachable": True, "offline": False}
+    except subprocess.TimeoutExpired:
+        return {"reachable": False, "offline": True}
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or "").lower()
+        offline = any(reason in detail for reason in ("timed out", "no route to host", "network is unreachable", "host is down"))
+        return {"reachable": False, "offline": offline}
+    except (ValueError, OSError):
+        return {"reachable": False, "offline": False}
 
 
 def run():
@@ -278,13 +283,14 @@ def run():
     RUN.mkdir(mode=0o755, exist_ok=True)
     atomic(RUN / "node-id", (identity_["id"] + "\n").encode())
     peers_hash = None
-    deadline = cooldown = started = 0.0
+    deadline = 0.0
     last_owner = None
-    owner = None
-    checked_at = 0.0
-    checker = ThreadPoolExecutor(max_workers=2)
+    term = 0
+    interval = 5.0  # A registry from before cadence negotiation still has a 15-second timeout.
+    checker = ThreadPoolExecutor(max_workers=1)
     peer_job = None
-    direct_job = None
+    verified_peers = {}
+    retry_ssh_at = 0.0
     known_managed = False
     misses = 0
     notify("READY=1")
@@ -292,7 +298,6 @@ def run():
         t = time.monotonic()
         config = load(CONFIG)
         notify("WATCHDOG=1")
-        broker_owner(config["user"])
         if deadline and t >= deadline:
             change(config["user"], False)
             deadline = 0
@@ -300,37 +305,28 @@ def run():
             config.get("elect", False)
             and config["managed"]
             and (STATE / "release.json").is_file()
-            and t >= cooldown
         )
-        if not deadline and ready:
-            # Once a managed primary is seen, ownership is determined by the registry.
-            # A live legacy backend defers the initial claim until the operator's cutover.
-            if not known_managed:
-                reachable = bool(config.get("legacy")) and probe(config["legacy"], b"[ OK ]")
-                misses = 0 if reachable else misses + 1
-            elif not owner:
-                # The witness has already missed three renewals. Check the former machine directly before claiming.
-                if not last_owner or last_owner == identity_["id"]:
-                    misses = 3
-                elif direct_job is None:
-                    direct_job = checker.submit(peer_status, config["user"], last_owner)
-                    misses = 0
-                elif direct_job.done():
-                    misses = 0 if direct_job.result()["serving"] else 3
-                    direct_job = None
-            else:
-                misses = 0
-                direct_job = None
+        wake = t + interval
+        if ready and not known_managed:
+            # This probe is only for adoption of a legacy server before the first fleet election.
+            reachable = bool(config.get("legacy")) and probe(config["legacy"], b"[ OK ]")
+            misses = 0 if reachable else misses + 1
         try:
-            result = api(
-                config,
-                "beat",
-                {"id": identity_["id"], "ready": bool(ready), "claim": misses >= 3},
-                identity_["token"],
-            )
-            write_json(RUN / "nodes.json", result["snapshot"], 0o644)
+            body = {"id": identity_["id"], "ready": bool(ready), "claim": not known_managed and misses >= 2}
+            if last_owner == identity_["id"] and config["managed"] and not config.get("elect") and not (RUN / "primary").exists():
+                states = subprocess.check_output(
+                    ["systemctl", "show", "-p", "ActiveState", "--value", "backend.service", "backend-fleet-ingress.service"],
+                    text=True,
+                ).split()
+                body["withdrawn"] = len(states) == 2 and all(s in ("inactive", "failed") for s in states)
+                body["checked_term"] = term
+            sent = time.monotonic()
+            result = api(config, "beat", body, identity_["token"])
+            interval = result.get("heartbeat_ms", 5000) / 1000
+            wake = t + interval
             known_managed = result["term"] > 0
             last_owner = result.get("last_owner")
+            online = {n["id"] for n in result["snapshot"]["nodes"] if n["online"]}
             peer_data = json.dumps(result["peers"], sort_keys=True)
             digest = hashlib.sha256(peer_data.encode()).digest()
             if digest != peers_hash:
@@ -340,22 +336,44 @@ def run():
                     input=peer_data.encode(),
                 )
                 peers_hash = digest
-                checked_at = 0
+                verified_peers.clear()
+                retry_ssh_at = t + interval
             if peer_job and peer_job.done():
-                write_json(RUN / "ssh.json", {"checked_at": time.time(), "peers": peer_job.result()}, 0o644)
+                generation, answers = peer_job.result()
+                if generation == peers_hash:
+                    verified_peers.update(answers)
+                    write_json(RUN / "ssh.json", {"checked_at": time.time(), "peers": verified_peers}, 0o644)
                 peer_job = None
-            if peer_job is None and (not checked_at or t - checked_at > 60):
-                peers = [p["id"] for p in result["peers"]]
-
-                def check(ids=peers, user=config["user"]):
-                    return {p: peer_status(user, p) for p in ids}
-
+            # Verify enrollment and changed keys. Established peers use only the registry heartbeat.
+            pending = [p["id"] for p in result["peers"] if p["id"] in online
+                       and not verified_peers.get(p["id"], {}).get("reachable")]
+            if pending and peer_job is None and t >= retry_ssh_at:
+                def check(ids=pending, user=config["user"], generation=peers_hash):
+                    return generation, {p: peer_status(user, p) for p in ids}
                 peer_job = checker.submit(check)
-                checked_at = t
+                retry_ssh_at = t + 60
+
+            if ready and known_managed and not result["owner"]:
+                claim = not last_owner or last_owner == identity_["id"]
+                if not claim and last_owner not in online:
+                    # A stopped application or watcher on a reachable peer is not a device failure.
+                    notify("WATCHDOG=1")
+                    claim = peer_status(config["user"], last_owner)["offline"]
+                if claim:
+                    body.update(claim=True, checked_owner=last_owner, checked_term=result["term"])
+                    sent = time.monotonic()
+                    result = api(config, "beat", body, identity_["token"])
+                    last_owner = result.get("last_owner")
+                    wake = sent + interval
+            write_json(RUN / "nodes.json", result["snapshot"], 0o644)
             owner = result["owner"]
+            term = result["term"]
+            if ready and owner and owner != identity_["id"]:
+                # After a late renewal, reuse the scheduled beat at the remaining timeout.
+                wake = min(wake, sent + result["remaining_ms"] / 1000 + 0.05)
             if owner == identity_["id"] and ready:
                 # Anchor the local watchdog before the request. Leave headroom for demotion.
-                deadline = t + result["remaining_ms"] / 1000 - 3
+                deadline = sent + result["remaining_ms"] / 1000 - 3
                 if time.monotonic() >= deadline:
                     change(config["user"], False)
                     deadline = 0
@@ -365,25 +383,16 @@ def run():
                         if not load(CONFIG)["elect"]:
                             deadline = 0
                             continue
-                        if not (RUN / "primary").exists():
-                            started = t
                         change(config["user"], True)
-                    if probe("http://127.0.0.1/_fleet/ready", b"ready") and probe(
-                        "http://127.0.0.1:3300/api/health", b'"ok"'
-                    ):
-                        if (
-                            Path("/etc/backend-fleet/tunnel.yml").is_file()
-                            and not (RUN / "ingress-ready").exists()
-                        ):
-                            atomic(RUN / "ingress-ready", b"ready\n")
-                            subprocess.run(
-                                ["systemctl", "start", "--no-block", "backend-fleet-ingress.service"],
-                                check=True,
-                            )
-                    elif t - started > 180:
-                        change(config["user"], False)
-                        deadline = 0
-                        cooldown = t + 60
+                    if (not (RUN / "ingress-ready").exists() and Path("/etc/backend-fleet/tunnel.yml").is_file()
+                            and probe("http://127.0.0.1/_fleet/ready", b"ready")
+                            and probe("http://127.0.0.1:3300/api/health", b'"ok"')):
+                        atomic(RUN / "ingress-ready", b"ready\n")
+                        try:
+                            subprocess.run(["systemctl", "start", "--no-block", "backend-fleet-ingress.service"], check=True)
+                        except subprocess.SubprocessError:
+                            (RUN / "ingress-ready").unlink(missing_ok=True)
+                            raise
             elif deadline or (config["managed"] and (RUN / "primary").exists()):
                 change(config["user"], False)
                 deadline = 0
@@ -392,8 +401,11 @@ def run():
         if deadline and time.monotonic() >= deadline:
             change(config["user"], False)
             deadline = 0
-        wake = t + 5 if not deadline else min(t + 5, deadline)
-        time.sleep(max(0, wake - time.monotonic()))
+        # The process watchdog is local to systemd. Only the registry beat contacts the fleet.
+        until = min(wake, deadline) if deadline else wake
+        while (remaining := until - time.monotonic()) > 0:
+            notify("WATCHDOG=1")
+            time.sleep(min(5, remaining))
 
 
 def main():
