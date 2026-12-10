@@ -67,17 +67,22 @@ def monitoring():
     drop = Path("/etc/systemd/system/promtail.service.d/93-backend-fleet.conf")
     if atomic(drop, (BASE / "promtail.conf").read_bytes()):
         run(["systemctl", "daemon-reload"])
-    # Older installed collectors use pipefail. A refused DNS query must publish a failed probe.
-    probe = Path("/usr/local/bin/node_reachability.sh")
-    if probe.is_file():
-        source = probe.read_text()
-        legacy = '  answers=$(dig +time=2 +tries=1 +short "$host" @1.1.1.1 2>/dev/null | sed \'/^$/d\' | wc -l)'
-        if legacy in source.splitlines():
-            data = source.replace(legacy + "\n", legacy + " || answers=0\n", 1).encode()
-            run(["bash", "-n"], input=data)
-            st = probe.stat()
-            atomic(probe, data, st.st_mode & 0o777)
-            os.chown(probe, st.st_uid, st.st_gid)
+    # Under pipefail, a refused DNS query is an observation and the top-ten reader must drain sort.
+    dns = '  answers=$(dig +time=2 +tries=1 +short "$host" @1.1.1.1 2>/dev/null | sed \'/^$/d\' | wc -l)'
+    ranked = """' "$SCAN_FILE" | sort -nr | """
+    for name, old, new in (
+        ("node_reachability.sh", dns, dns + " || answers=0"),
+        ("node_dir_usage.sh", ranked + "head -n 10)", ranked + "sed -n '1,10p')"),
+    ):
+        collector = Path("/usr/local/bin") / name
+        if collector.is_file():
+            source = collector.read_text()
+            if old in source.splitlines():
+                data = "\n".join(new if line == old else line for line in source.split("\n")).encode()
+                run(["bash", "-n"], input=data)
+                st = collector.stat()
+                atomic(collector, data, st.st_mode & 0o777)
+                os.chown(collector, st.st_uid, st.st_gid)
 
 
 def managed_browser(user, fresh=False):
