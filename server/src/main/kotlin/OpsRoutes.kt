@@ -33,6 +33,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import net.sdfgsdfg.data.model.ARCANA_PYRAMID_RUN_LABEL
 import net.sdfgsdfg.data.model.ArcanaIngestDto
+import net.sdfgsdfg.data.model.FleetSnapshotDto
 import net.sdfgsdfg.data.model.IssueEventChangeDto
 import net.sdfgsdfg.data.model.IssueEventDto
 import net.sdfgsdfg.data.model.IssueItemDto
@@ -81,6 +82,8 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeSource
 
 private val opsJson = Json {
     ignoreUnknownKeys = true
@@ -88,12 +91,23 @@ private val opsJson = Json {
 }
 
 private val fleetSnapshotFile = File(System.getenv("FLEET_SNAPSHOT_FILE") ?: "/run/backend-fleet/nodes.json")
+private var nextFleetRead = TimeSource.Monotonic.markNow()
+private var cachedFleetSnapshot: FleetSnapshotDto? = null
 
-internal fun readFleetSnapshot(file: File = fleetSnapshotFile): net.sdfgsdfg.data.model.FleetSnapshotDto? =
+internal fun readFleetSnapshot(file: File = fleetSnapshotFile): FleetSnapshotDto? =
     if (!file.isFile) null else runCatching {
-        val snapshot = opsJson.decodeFromString<net.sdfgsdfg.data.model.FleetSnapshotDto>(file.readText())
+        val snapshot = opsJson.decodeFromString<FleetSnapshotDto>(file.readText())
         snapshot.copy(stale = System.currentTimeMillis() - file.lastModified() > 20_000)
     }.getOrNull()
+
+@Synchronized
+private fun dashboardFleetSnapshot(): FleetSnapshotDto? {
+    if (nextFleetRead.hasPassedNow()) {
+        cachedFleetSnapshot = readFleetSnapshot() ?: cachedFleetSnapshot?.copy(stale = true)
+        nextFleetRead = TimeSource.Monotonic.markNow() + 2.minutes
+    }
+    return cachedFleetSnapshot
+}
 
 internal fun OpsSummaryDto.forViewer(viewer: OpsViewerDto) =
     if (fleet == null || viewer.role == "admin") this else copy(fleet = null)
@@ -547,7 +561,7 @@ private fun opsSummary(
 
     return OpsSummaryDto(
         generatedAtMs = System.currentTimeMillis(),
-        fleet = readFleetSnapshot(),
+        fleet = dashboardFleetSnapshot(),
         repos = listOf(
             RepoHealthDto(
                 id = "backend",

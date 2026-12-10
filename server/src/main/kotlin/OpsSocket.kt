@@ -96,13 +96,7 @@ internal class OpsSocketHub(
     init {
         scope.launch(Dispatchers.IO) {
             var previous: ServerPyCiDto? = null
-            var previousFleet: net.sdfgsdfg.data.model.FleetSnapshotDto? = null
             while (isActive) {
-                if (clients.any { it.principal.viewer.role == "admin" }) {
-                    val fleet = readFleetSnapshot()?.copy(observedAtMs = 0)
-                    if (fleet != previousFleet) broadcastSummary()
-                    previousFleet = fleet
-                }
                 runCatching { serverPyCi.snapshot() }.onSuccess { next ->
                     if (previous != next) broadcastSummary()
                     previous = next
