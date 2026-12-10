@@ -129,13 +129,17 @@ def verify_files(src, manifest):
 
 
 def capture_source(project, revision, destination, user):
-    """Package one real Git commit, including its shallow boundary, from any installed checkout."""
+    """Package the revision and the unpublished ancestry needed by the normal upstream update."""
+    upstream = git(user, project, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main")
+    depth = 1
+    if upstream:
+        depth += int(git(user, project, "rev-list", "--count", upstream + ".." + revision))
     with tempfile.TemporaryDirectory(prefix="fleet-source-") as dirname:
         repo = Path(dirname)
         shutil.chown(repo, user=user)
         git(user, repo, "init", "--quiet", "--bare", "--initial-branch=release")
         git(user, repo, "-c", "pack.threads=1", "-c", "pack.windowMemory=32m",
-            "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1",
+            "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", f"--depth={depth}",
             project.as_uri(), revision + ":refs/heads/release")
         if git(user, repo, "rev-parse", "HEAD") != revision:
             raise ValueError("Captured Git revision differs from " + str(project))
@@ -377,7 +381,8 @@ def checkout_sources(src, user, manifest):
                     run([*as_user, "tar", "--no-same-owner", "-C", str(repo_dir), "-xf", str(src / archive_name)])
                     if git(user, repo_dir, "rev-parse", "HEAD") != item["revision"]:
                         raise ValueError("Unexpected release commit for " + rel)
-                    git(user, project, "fetch", "--quiet", "--no-tags", "--update-shallow", repo_dir.as_uri(), "HEAD")
+                    depth = ["--unshallow"] if git(user, project, "rev-parse", "--is-shallow-repository") == "true" else []
+                    git(user, project, "fetch", "--quiet", "--no-tags", *depth, "--update-shallow", repo_dir.as_uri(), "HEAD")
             elif item.get("bundle"):
                 git(user, project, "fetch", "--quiet", source, "HEAD")
             else:
