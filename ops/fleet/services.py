@@ -71,6 +71,7 @@ def baseline():
 def configure(user):
     roles = json.loads((BASE / "roles.json").read_text())
     native_trading = (STATE / "native-trading.json").exists()
+    provisioned = (STATE / "release.json").is_file()
     trading_gate = f"ConditionPathExists=|{RUN}/primary\nConditionPathExists=|{RUN}/trading-delegated\n"
     for manager, group in roles.items():
         root = Path("/etc/systemd") / manager
@@ -83,7 +84,8 @@ def configure(user):
             primary += timers
             session.update(timers)
         for name in dict.fromkeys(primary + group["guard"] + group["funded"] + list(group.get("session", []))):
-            if native_trading and name.startswith("tradebot-"):
+            # Stock gates are provisioned once. Tradebot owns commissioned unit definitions.
+            if name.startswith("tradebot-") and (native_trading or provisioned):
                 continue
             condition = (
                 trading_gate
@@ -107,7 +109,7 @@ def configure(user):
         ctl(user, manager, "daemon-reload")
     baseline()
     firewall_gate = Path("/etc/systemd/system/tradebot-ib-loopback-firewall.service.d/92-backend-fleet.conf")
-    if firewall_gate.is_file() and "PartOf=" + TARGET in firewall_gate.read_text():
+    if not provisioned and firewall_gate.is_file() and "PartOf=" + TARGET in firewall_gate.read_text():
         firewall_gate.unlink()
         ctl(user, "system", "daemon-reload")
     groups = subprocess.check_output(
