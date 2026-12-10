@@ -250,7 +250,7 @@ internal actual fun connectOpsSocket(
                 if (message?.type == "pong") {
                     lastPong = window.performance.now()
                     val latency = message.clientTimestamp?.let { (window.performance.now() - it).toLong().coerceAtLeast(0L) }
-                    onState(OpsSocketState(OpsSocketStatus.CONNECTED, latency))
+                    onState(OpsSocketState(OpsSocketStatus.CONNECTED, latency, lastPongAtMs = message.serverTimestamp))
                 } else if (message != null) {
                     onMessage(message)
                 }

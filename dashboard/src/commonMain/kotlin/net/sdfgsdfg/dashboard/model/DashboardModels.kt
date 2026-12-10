@@ -29,6 +29,7 @@ internal data class OpsSocketState(
     val status: OpsSocketStatus = OpsSocketStatus.CONNECTING,
     val latencyMs: Long? = null,
     val detail: String? = null,
+    val lastPongAtMs: Long? = null,
 )
 
 data class OpsGithubAuthWindowState(
