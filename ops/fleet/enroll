@@ -9,6 +9,14 @@ if [[ $EUID != 0 ]]; then exec sudo FLEET_USER="$user" "$0" "$action" "$@"; fi
 getent passwd "$user" >/dev/null
 broker_packages=(python3-pyatspi python3-xlib libatk-wrapper-java-jni at-spi2-core xdotool xclip imagemagick tesseract-ocr tesseract-ocr-eng)
 
+# Logback opens its rolling file as the service user. Preserve a working site's directory permissions.
+if [[ $action == install || $action == configure-installed || ( $action == prepare && -f /var/lib/backend-fleet/staged.json ) ]]; then
+    log_dir=/var/log/backend
+    if [[ ! -d $log_dir ]] || ! runuser -u "$user" -- sh -c 'test -w "$1" && test -x "$1"' sh "$log_dir"; then
+        install -d -m0750 -o "$user" -g "$(id -gn "$user")" -- "$log_dir"
+    fi
+fi
+
 install_tools() {
     install -d -m755 "$dest" /run/backend-fleet
     install -d -m700 /var/lib/backend-fleet
