@@ -70,6 +70,8 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.channels.SocketChannel
 import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.Paths
@@ -93,11 +95,19 @@ private val opsJson = Json {
 private val fleetSnapshotFile = File(System.getenv("FLEET_SNAPSHOT_FILE") ?: "/run/backend-fleet/nodes.json")
 private var nextFleetRead = TimeSource.Monotonic.markNow()
 private var cachedFleetSnapshot: FleetSnapshotDto? = null
+private var rosterVersion: Triple<File, FileTime, Any?>? = null
+private var rosterContents: FleetSnapshotDto? = null
 
+@Synchronized
 internal fun readFleetSnapshot(file: File = fleetSnapshotFile): FleetSnapshotDto? =
-    if (!file.isFile) null else runCatching {
-        val snapshot = opsJson.decodeFromString<FleetSnapshotDto>(file.readText())
-        snapshot.copy(stale = System.currentTimeMillis() - file.lastModified() > 20_000)
+    runCatching {
+        val stat = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        val version = Triple(file, stat.lastModifiedTime(), stat.fileKey())
+        if (version != rosterVersion) {
+            rosterContents = opsJson.decodeFromString<FleetSnapshotDto>(file.readText())
+            rosterVersion = version
+        }
+        rosterContents?.copy(stale = System.currentTimeMillis() - stat.lastModifiedTime().toMillis() > 40_000)
     }.getOrNull()
 
 @Synchronized

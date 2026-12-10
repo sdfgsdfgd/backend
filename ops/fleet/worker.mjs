@@ -18,8 +18,10 @@ function snapshot(state, now) {
     const nodes = Object.values(state.nodes).map(n => ({
         id: n.id, name: n.name, ipv4: n.ipv4, primary: state.owner === n.id && now < state.expires,
         online: now - n.seen < ttl, ip_since_ms: n.since, ip_changed: n.changed,
+        ipv4_until_ms: Math.min(n.seen + ttl, (n.seen4 ?? n.seen) + 3 * heartbeatMs),
+        ...(n.ipv6 && {ipv6:n.ipv6, ipv6_until_ms:Math.min(n.seen + ttl, n.seen6 + 3 * heartbeatMs)}),
     })).sort((a,b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-    return {observed_at_ms: now, nodes};
+    return {observed_at_ms: now, nodes, home_node_id:state.home ?? null};
 }
 
 export class Fleet {
@@ -69,9 +71,14 @@ export class Fleet {
             return ok({ticket});
         }
         if (action === "snapshot" && admin) return ok(snapshot(state, now));
+        if (action === "set-home" && admin) {
+            if (!idPattern.test(b.id) || !state.nodes[b.id]) fail(400, "enrolled home node required");
+            state.home = b.id; await save(); return ok({home_node_id:b.id});
+        }
         if (action === "remove" && admin) {
             if (state.owner === b.id && now < state.expires) fail(409, "stop the incumbent before removing it");
             if (state.lastOwner === b.id) state.lastOwner = null;
+            if (state.home === b.id) delete state.home;
             delete state.nodes[b.id]; await save(); return ok({removed:true});
         }
         if (!idPattern.test(b.id)) fail(400, "invalid node id");
@@ -88,7 +95,7 @@ export class Fleet {
             const {until, ...identity} = ticket;
             const rotated = !!node && node.ipv4 !== ip;
             state.nodes[b.id] = {...identity, auth:token, ipv4:ip, since:rotated ? now : (node?.since ?? now),
-                changed:rotated || (node?.changed ?? false), seen:now};
+                changed:rotated || (node?.changed ?? false), seen:now, seen4:now};
             delete state.tickets[auth]; await save(); return ok({joined:true});
         }
         if (!node || node.auth !== auth) fail(403, "unknown node");
@@ -99,8 +106,14 @@ export class Fleet {
             return ok({released:true});
         }
         if (action !== "beat") fail(404, "unknown operation");
-        if (!isIpv4(ip)) fail(400, "use the node's IPv4 connection");
-        if (node.ipv4 !== ip) { node.ipv4 = ip; node.since = now; node.changed = true; }
+        // The edge supplies the address. A member can only attest the connection it actually used.
+        if (isIpv4(ip)) {
+            if (node.ipv4 !== ip) { node.ipv4 = ip; node.since = now; node.changed = true; }
+            node.seen4 = now;
+        } else if (typeof ip === "string" && ip.includes(":") && /^[a-f0-9:]+$/i.test(ip)) {
+            node.seen4 ??= node.seen;
+            node.ipv6 = ip; node.seen6 = now;
+        } else fail(400, "edge IP required");
         node.seen = now;
         if (state.expires <= now) state.owner = null;
         // A planned withdrawal is reported only after the local public workloads have stopped.
