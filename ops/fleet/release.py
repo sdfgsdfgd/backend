@@ -96,7 +96,15 @@ def managed_browser(user, fresh=False):
                 f'{launcher} {server}/venv/bin/python {server}/z_grpc_server.py\n')
     else:
         body = path.read_text() if path.is_file() else ""
-        if launcher not in body or re.search(r"(?m)^ExecStop=", body):
+        if not body:
+            stop = run(["runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{account.pw_uid}",
+                        "systemctl", "--user", "show", "server_py.service", "-p", "ExecStop", "--value"],
+                       capture_output=True, text=True).stdout
+            legacy = "argv[]=/bin/bash -c pkill -f z_grpc_server.py || fuser -k /tmp/server_py/server_py.sock || true ;"
+            if stop.count("{ path=") != 1 or legacy not in stop:
+                return
+            body = "[Service]\n"
+        elif launcher not in body or re.search(r"(?m)^ExecStop=", body):
             return
     # systemd owns this private X server and all its children. The legacy process-name kill also matches its own shell.
     body = body.replace("[Service]\n", "[Service]\nExecStop=\nKillMode=control-group\n", 1)
