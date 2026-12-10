@@ -47,17 +47,17 @@ def user_dir(user):
     return Path(pwd.getpwnam(user).pw_dir) / ".ssh/backend-fleet"
 
 
-def api(config, action, payload, token):
+def api(config, action, payload, token, family=socket.AF_INET):
     url = urllib.parse.urlsplit(config["registry"])
     if url.scheme != "https" or url.username or url.password:
         raise ValueError("Fleet registry requires HTTPS")
     conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=2.5)
 
-    def ipv4(address, timeout, source_address=None):
-        ips = socket.getaddrinfo(*address, family=socket.AF_INET, type=socket.SOCK_STREAM)
-        return socket.create_connection(ips[0][4], timeout, source_address)
+    def connect(address, timeout, source_address=None):
+        ips = socket.getaddrinfo(*address, family=family, type=socket.SOCK_STREAM)
+        return socket.create_connection(ips[0][4][:2], timeout, source_address)
 
-    conn._create_connection = ipv4
+    conn._create_connection = connect
     try:
         conn.request(
             "POST",
@@ -296,6 +296,8 @@ def run():
     retry_ssh_at = 0.0
     known_managed = False
     misses = 0
+    ipv6_next = False
+    retry_ipv6_at = 0.0
     notify("READY=1")
     while True:
         t = time.monotonic()
@@ -324,7 +326,15 @@ def run():
                 body["withdrawn"] = len(states) == 2 and all(s in ("inactive", "failed") for s in states)
                 body["checked_term"] = term
             sent = time.monotonic()
-            result = api(config, "beat", body, identity_["token"])
+            use_ipv6 = ipv6_next and t >= retry_ipv6_at
+            try:
+                result = api(config, "beat", body, identity_["token"], socket.AF_INET6 if use_ipv6 else socket.AF_INET)
+            except (OSError, RuntimeError):
+                if not use_ipv6:
+                    raise
+                retry_ipv6_at = t + 3600
+                result = api(config, "beat", body, identity_["token"])
+            ipv6_next = not use_ipv6
             interval = result.get("heartbeat_ms", 5000) / 1000
             wake = t + interval
             known_managed = result["term"] > 0

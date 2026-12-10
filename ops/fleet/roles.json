@@ -1,7 +1,8 @@
 {
   "system": {
-    "start": ["postgresql@17-main.service", "postgresql.service", "loki.service", "promtail.service", "prometheus-node-exporter.service", "prometheus-process-exporter.service", "prometheus.service", "grafana-server.service", "backend.service", "node-dir-usage.timer", "node-reachability.timer"],
-    "guard": ["node-dir-usage.service", "node-reachability.service", "frontend.service", "tradebot-journal-prune.timer", "tradebot-journal-prune.service"],
+    "baseline": ["loki.service", "promtail.service", "prometheus-node-exporter.service", "prometheus-process-exporter.service", "prometheus.service", "grafana-server.service", "node-dir-usage.timer", "node-reachability.timer"],
+    "start": ["postgresql@17-main.service", "postgresql.service", "backend.service"],
+    "guard": ["frontend.service", "tradebot-journal-prune.timer", "tradebot-journal-prune.service"],
     "funded": []
   },
   "user": {

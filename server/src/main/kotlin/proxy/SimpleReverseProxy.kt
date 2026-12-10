@@ -30,6 +30,7 @@ import net.sdfgsdfg.IpDisposition
 import net.sdfgsdfg.RequestEventRecordedKey
 import net.sdfgsdfg.RequestEvents
 import net.sdfgsdfg.isOwnerNetworkIp
+import net.sdfgsdfg.isGrafanaViewerIp
 import net.sdfgsdfg.silentDrop
 import org.apache.hc.client5.http.HttpHostConnectException
 import org.slf4j.LoggerFactory
@@ -265,7 +266,7 @@ internal class SimpleReverseProxy(
                     append("X-Forwarded-Host", call.request.host())
                     append("X-Forwarded-Proto", if (call.request.origin.scheme == "https") "https" else "http")
                     append("X-Forwarded-For", remote)
-                    if (matchedRule == "grafana" && isOwnerNetworkIp(remote)) {
+                    if (matchedRule == "grafana" && isGrafanaViewerIp(remote)) {
                         append("X-WEBAUTH-USER", "x")
                     }
                 }

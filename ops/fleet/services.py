@@ -53,20 +53,36 @@ def ctl(user, manager, *args, check=True):
     )
 
 
+def baseline():
+    """Enable the native monitoring units on every provisioned node."""
+    units = json.loads((BASE / "roles.json").read_text())["system"]["baseline"]
+    triggered = [n.removesuffix(".timer") + ".service" for n in units if n.endswith(".timer")]
+    gate = f"[Unit]\nConditionPathExists={STATE}/release.json\n".encode()
+    changed = False
+    for name in units + triggered:
+        path = Path("/etc/systemd/system") / (name + ".d") / "92-backend-fleet.conf"
+        changed |= atomic(path, gate)
+    if changed:
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+    if (STATE / "release.json").is_file():
+        subprocess.run(["systemctl", "enable", "--now", "--no-block", *units], check=True)
+
+
 def configure(user):
     roles = json.loads((BASE / "roles.json").read_text())
     native_trading = (STATE / "native-trading.json").exists()
     trading_gate = f"ConditionPathExists=|{RUN}/primary\nConditionPathExists=|{RUN}/trading-delegated\n"
     for manager, group in roles.items():
         root = Path("/etc/systemd") / manager
+        primary = list(group["start"])
         session = set(group.get("session", []))
         if manager == "user" and not native_trading and (STATE / "stock-timers.json").is_file():
             timers = json.loads((STATE / "stock-timers.json").read_text())
             if not all(re.fullmatch(r"tradebot-[a-z0-9-]+\.timer", t) for t in timers):
                 raise ValueError("Invalid stock timer")
-            group["start"] += timers
+            primary += timers
             session.update(timers)
-        for name in dict.fromkeys(group["start"] + group["guard"] + group["funded"] + list(group.get("session", []))):
+        for name in dict.fromkeys(primary + group["guard"] + group["funded"] + list(group.get("session", []))):
             if native_trading and name.startswith("tradebot-"):
                 continue
             condition = (
@@ -84,11 +100,12 @@ def configure(user):
             atomic(root / (name + ".d") / "92-backend-fleet.conf", gate.encode())
         target = (
             "[Unit]\nDescription=Fleet primary workloads\nConditionPathExists=/run/backend-fleet/primary\nWants="
-            + " ".join(group["start"])
+            + " ".join(primary)
             + "\n"
         )
         atomic(root / TARGET, target.encode())
         ctl(user, manager, "daemon-reload")
+    baseline()
     firewall_gate = Path("/etc/systemd/system/tradebot-ib-loopback-firewall.service.d/92-backend-fleet.conf")
     if firewall_gate.is_file() and "PartOf=" + TARGET in firewall_gate.read_text():
         firewall_gate.unlink()
@@ -168,7 +185,7 @@ def loaded(user, manager):
         line.split()[0] for line in subprocess.check_output(command, text=True).splitlines() if line.strip()
     }
     groups = json.loads((BASE / "roles.json").read_text())[manager]
-    names = {name for units in groups.values() for name in units}
+    names = {name for kind, units in groups.items() if kind != "baseline" for name in units}
     return sorted(
         n
         for n in units

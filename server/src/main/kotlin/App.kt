@@ -187,7 +187,7 @@ private fun Application.routes(runtime: BackendRuntime) = routing {
 
         val serverCall = call
         val clientSession = this
-        val trusted = isOwnerNetworkIp(remoteIp)
+        val trusted = isGrafanaViewerIp(remoteIp)
         runtime.proxyWebSocket.webSocket(urlString = targetUrl, request = {
             headers {
                 listOf("Cookie", "Authorization", "Origin", "User-Agent").forEach { header ->

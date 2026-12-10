@@ -35,6 +35,7 @@ data class FleetSnapshotDto(
     @SerialName("observed_at_ms") val observedAtMs: Long,
     val nodes: List<FleetNodeDto>,
     val stale: Boolean = false,
+    @SerialName("home_node_id") val homeNodeId: String? = null,
 )
 
 @Serializable
@@ -46,6 +47,9 @@ data class FleetNodeDto(
     val online: Boolean,
     @SerialName("ip_since_ms") val ipSinceMs: Long,
     @SerialName("ip_changed") val ipChanged: Boolean,
+    @SerialName("ipv4_until_ms") val ipv4UntilMs: Long = 0,
+    val ipv6: String? = null,
+    @SerialName("ipv6_until_ms") val ipv6UntilMs: Long = 0,
 )
 
 @Serializable

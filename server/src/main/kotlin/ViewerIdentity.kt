@@ -16,6 +16,7 @@ private const val ownerGithubId = 16299826L // sdfgsdfgd
 private const val ownerRole = "admin"
 private const val guestUserId = "guest"
 private const val guestRole = "guest"
+private val fleetMember = !System.getenv("FLEET_NODE_ID").isNullOrBlank()
 private val ownerPublicIpFile = Paths.get(
     System.getenv("OWNER_PUBLIC_IP_FILE")?.trim()?.takeIf { it.isNotBlank() }
         ?: "/home/x/Desktop/SCRIPTS/public_ip.txt"
@@ -75,11 +76,26 @@ internal fun OpsViewerDto.canWriteIssues() = issueWrite || OPS_CAPABILITY_ISSUES
 
 internal fun isOwnerNetworkIp(ip: String) = ownerNetworkProof(ip) != null
 
-private fun ownerNetworkProof(ip: String): String? = when {
-    ip.isLoopbackIp() -> "loopback"
-    ip.startsWith("192.168.1.") -> "lan"
-    ip.matchesCurrentOwnerPublicIp() -> "owner_network"
-    else -> null
+internal fun isGrafanaViewerIp(ip: String) = ownerNetworkProof(ip, includeFleetViewers = true) != null
+
+private fun ownerNetworkProof(ip: String, includeFleetViewers: Boolean = false): String? {
+    if (ip.isLoopbackIp()) return "loopback"
+    if (ip.startsWith("192.168.1.")) return "lan"
+    if (!fleetMember) return "owner_network".takeIf { ip.matchesCurrentOwnerPublicIp() }
+    val fleet = readFleetSnapshot() ?: return null
+    if (fleet.stale) return null
+    val now = System.currentTimeMillis()
+    for (node in fleet.nodes) {
+        val home = node.id == fleet.homeNodeId
+        if (!node.online || (!home && !includeFleetViewers)) continue
+        val matches = if (':' in ip) {
+            now < node.ipv6UntilMs && node.ipv6?.let { sameIpv6Network(ip, it, if (home) 8 else 16) } == true
+        } else {
+            now < node.ipv4UntilMs && ip == node.ipv4
+        }
+        if (matches) return if (home) "owner_network" else "fleet_viewer"
+    }
+    return null
 }
 
 private fun String.isLoopbackIp() =
@@ -88,7 +104,7 @@ private fun String.isLoopbackIp() =
 private fun String.matchesCurrentOwnerPublicIp(): Boolean {
     val (ipv4, ipv6) = currentOwnerPublicIps()
     return if (contains(":")) {
-        ipv6 != null && sameIpv6Prefix64(this, ipv6)
+        ipv6 != null && sameIpv6Network(this, ipv6, 8)
     } else {
         ipv4 != null && this == ipv4
     }
@@ -118,11 +134,11 @@ private fun currentOwnerPublicIps(): Pair<String?, String?> {
     return v4 to v6
 }
 
-private fun sameIpv6Prefix64(left: String, right: String): Boolean {
+private fun sameIpv6Network(left: String, right: String, bytes: Int): Boolean {
     val leftBytes = runCatching { InetAddress.getByName(left).address }.getOrNull() ?: return false
     val rightBytes = runCatching { InetAddress.getByName(right).address }.getOrNull() ?: return false
     if (leftBytes.size != 16 || rightBytes.size != 16) return false
-    return (0 until 8).all { leftBytes[it] == rightBytes[it] }
+    return (0 until bytes).all { leftBytes[it] == rightBytes[it] }
 }
 
 private fun String.redactedIp(): String = when {

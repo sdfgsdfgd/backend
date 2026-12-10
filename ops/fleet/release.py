@@ -18,7 +18,7 @@ import time
 
 import python_runtime
 from python_runtime import checksum
-from services import BASE, RUN, STATE, atomic, configure, ctl
+from services import BASE, RUN, STATE, atomic, baseline, configure, ctl
 
 REPOS = [
     "Desktop/kotlin/backend",
@@ -193,6 +193,7 @@ def capture(out, user, application_data=None):
     for manager, group in roles.items():
         folder = Path("/etc/systemd/system") if manager == "system" else home / ".config/systemd/user"
         names = {name for units in group.values() for name in units}
+        names.update(n.removesuffix(".timer") + ".service" for n in group.get("baseline", []) if n.endswith(".timer"))
         names.update(
             p.name for p in folder.glob("tradebot-*") if p.suffix in (".service", ".target", ".timer", ".path")
         )
@@ -624,7 +625,7 @@ def inventory(user):
             report["files"][str(path)] = str(path.resolve())
     roles = load_json(BASE / "roles.json")
     for manager in ("system", "user"):
-        units = list(roles[manager]["start"])
+        units = roles[manager]["start"] + roles[manager].get("baseline", [])
         if manager == "user":
             units += [
                 "tradebot-ib-gateway.service",
@@ -815,13 +816,18 @@ def restore(src, manifest, user):
             b"[Service]\nEnvironmentFile=/etc/backend-fleet/db.env\n",
         )
         run(["systemctl", "daemon-reload"])
-    if saved.get("grafana") != manifest["files"]["grafana.db"]:
+    target = Path("/var/lib/grafana/grafana.db")
+    if not saved.get("grafana") and (STATE / "release.json").is_file() and target.is_file():
+        with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as conn:
+            conn.execute("SELECT id FROM dashboard LIMIT 1")
+        saved["grafana"] = "adopted"
+        atomic(previous, json.dumps(saved).encode(), 0o600)
+    if not saved.get("grafana"):
         if subprocess.run(["systemctl", "is-active", "--quiet", "grafana-server.service"]).returncode == 0:
             raise SystemExit("Grafana must be stopped before importing its database")
         with sqlite3.connect(f"file:{src / 'grafana.db'}?mode=ro", uri=True) as conn:
             if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise ValueError("Invalid Grafana snapshot")
-        target = Path("/var/lib/grafana/grafana.db")
         if target.exists():
             prior = target.with_name("grafana.before-fleet-" + checksum(target)[:12] + ".db")
             os.replace(target, prior)
@@ -834,7 +840,9 @@ def restore(src, manifest, user):
         os.chown(target, owner.pw_uid, owner.pw_gid)
         saved["grafana"] = manifest["files"]["grafana.db"]
         atomic(previous, json.dumps(saved).encode(), 0o600)
-    print("Private PostgreSQL restore and Grafana integrity verified; both services are offline.")
+    if not target.is_file():
+        raise SystemExit("The enrolled node's Grafana database is missing")
+    print("PostgreSQL restore complete. Grafana uses its node-local database.")
 
 
 def verify_release(src, user):
@@ -855,7 +863,7 @@ def verify_release(src, user):
             raise ValueError("Private service configuration differs from this release: " + name)
     if (
         data.get("postgres") != manifest["files"]["database.dump"]
-        or data.get("grafana") != manifest["files"]["grafana.db"]
+        or not data.get("grafana") or not Path("/var/lib/grafana/grafana.db").is_file()
     ):
         raise SystemExit("Required application data release has not been restored")
     checks = [
@@ -880,6 +888,7 @@ def verify_release(src, user):
         json.dumps({**staged, "data": data, "configuration": report["configuration"]}).encode(),
         0o600,
     )
+    baseline()
     print("Service release and host prerequisites verified.")
 
 
@@ -1078,6 +1087,7 @@ if __name__ == "__main__":
                 ).encode(),
                 0o600,
             )
+            baseline()
     elif args.action in ("capture", "capture-data"):
         if not root.exists() and root.is_relative_to(Path(pwd.getpwnam(args.user).pw_dir)):
             run(["runuser", "-u", args.user, "--", "mkdir", "-p", "-m", "700", str(root)])
