@@ -1016,6 +1016,7 @@ if __name__ == "__main__":
         monitoring()
         if args.action == "configure-installed":
             managed_browser(args.user)
+            reporting_unit(args.user, Path(pwd.getpwnam(args.user).pw_dir) / "Desktop/py/tradebot")
     elif args.action == "reporting-unit":
         reporting_unit(args.user, root)
     elif args.action == "replay-swap":
