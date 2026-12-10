@@ -18,7 +18,7 @@ import time
 
 import python_runtime
 from python_runtime import checksum
-from role import BASE, RUN, STATE, atomic, configure, ctl
+from services import BASE, RUN, STATE, atomic, configure, ctl
 
 REPOS = [
     "Desktop/kotlin/backend",
@@ -180,7 +180,7 @@ def capture(out, user, application_data=None):
     roles = json.loads((BASE / "roles.json").read_text())
     for manager, group in roles.items():
         folder = Path("/etc/systemd/system") if manager == "system" else home / ".config/systemd/user"
-        names = set(group["start"] + group["guard"] + group["funded"])
+        names = {name for units in group.values() for name in units}
         names.update(
             p.name for p in folder.glob("tradebot-*") if p.suffix in (".service", ".target", ".timer", ".path")
         )
@@ -479,114 +479,11 @@ def python_environments(user, src, manifest):
             [*as_user, uv, "pip", "install", "--python", str(venv / "bin/python"), "-r", "requirements.txt"],
             cwd=home / path,
         )
-    index = load_json(src / python_runtime.INDEX) if python_runtime.INDEX in manifest["files"] else None
-    market_inputs(user, index)
-
-
-def market_inputs(user, software=None):
-    home = Path(pwd.getpwnam(user).pw_dir)
     project = home / "Desktop/py/tradebot"
     reporting_unit(user, project)
-    if (STATE / "config.json").is_file() and not (STATE / "native-trading.json").exists() and not any(
-        (RUN / name).exists() for name in ("funded", "broker-session", "broker-owner")
-    ):
-        # These stock dispatchers read both files before deciding which calendar is due.
-        # Leave the timers installed. Remove the staging condition before native source adoption.
-        needed = ("live_capital_plan.json", "active_strategy_integrity.json")
-        selection_present = all((project / "db/calibration" / name).is_file() for name in needed)
-        gate = "[Unit]\n" + "".join("ConditionPathExists=%h/Desktop/py/tradebot/db/calibration/" + n + "\n" for n in needed)
-        changed = False
-        for champion in ("gold", "mcl"):
-            path = Path("/etc/systemd/user") / f"tradebot-{champion}-schedule.service.d/95-backend-fleet-selection.conf"
-            if not selection_present:
-                changed = atomic(path, gate.encode()) or changed
-            elif path.is_file() and path.read_text() == gate:
-                path.unlink()
-                changed = True
-        if changed:
-            ctl(user, "user", "daemon-reload")
     python = str(home / ".local/share/tradebot/venv/bin/python")
-    owner = ["runuser", "-u", user, "--", python]
-    probe = [*owner, "-c", "from tradebot.live.common.gateway_process import __file__"]
-    if subprocess.run(probe, cwd="/", capture_output=True).returncode:
-        run([*owner, "-m", "pip", "install", "--no-deps", "--editable", str(project)])
-    run(probe, cwd="/")
-    manifest = load_json(project / "backtests/core/evidence/documented-return-inputs/manifest.json")
-    files = manifest["files"]
-    absent = [name for name in files if not (project / name).is_file()]
-    if absent:
-        run(
-            [
-                "runuser",
-                "-u",
-                user,
-                "--",
-                str(home / ".local/share/tradebot/venv/bin/python"),
-                "-m",
-                "tradebot.backtest.tools.cache_ops",
-                "returns",
-                "--bootstrap-only",
-            ],
-            cwd=project,
-        )
-    restored = set(absent)
-    for name, meta in files.items():
-        path = project / name
-        if not path.is_file() or (
-            (meta["immutable"] or name in restored) and checksum(path) != meta["sha256"]
-        ):
-            raise ValueError("Invalid Tradebot market input: " + name)
-    print(
-        "Tradebot market inputs",
-        len(files),
-        "present,",
-        len(restored),
-        "restored; documentary snapshot",
-        manifest["captured_at_utc"],
-        flush=True,
-    )
-    authority = project / "db/calibration/active_strategy_integrity.json"
-    if not authority.is_file():
-        return
-    if software is None and (STATE / "staged.json").is_file():
-        stage = load_json(STATE / "staged.json")
-        src = Path(stage["source"])
-        if (src / python_runtime.INDEX).is_file():
-            index = src / python_runtime.INDEX
-            if (checksum(src / "release.json") != stage["release_sha256"]
-                    or checksum(index) != load_json(src / "release.json")["files"][index.name]):
-                raise ValueError("Staged Tradebot software reference has changed")
-            software = load_json(index)
-    if software is not None:
-        python_runtime.check_commissioning(home, software)
-        if python_runtime.inventory(home / python_runtime.PREFIX) != software:
-            raise ValueError("The installed environment differs from its sealed Tradebot software")
-        return
-    recorded = load_json(authority)["coverage"]["python"]["packages"]
-    as_user = ["runuser", "-u", user, "--"]
-    script = "import importlib.metadata as m,json;print(json.dumps({d.metadata['Name'].lower().replace('_','-'):d.version for d in m.distributions()}))"
-    installed = json.loads(run([*as_user, python, "-c", script], capture_output=True, text=True).stdout)
-    wanted = [
-        f"{pkg}=={entry['version']}"
-        for pkg, entry in recorded.items()
-        if installed.get(pkg.lower().replace("_", "-")) != entry["version"]
-    ]
-    if wanted:
-        run(
-            [
-                *as_user,
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
-                "--find-links",
-                "deploy/vendor",
-                *wanted,
-            ],
-            cwd=project,
-        )
-    print("Verified commissioned Python versions for", len(recorded), "packages.", flush=True)
+    if subprocess.run([*as_user, python, "-c", "import tradebot"], cwd="/", capture_output=True).returncode:
+        run([*as_user, python, "-m", "pip", "install", "--no-deps", "--editable", str(project)])
 
 
 def reporting_unit(user, project):
@@ -1103,7 +1000,6 @@ if __name__ == "__main__":
             "audit",
             "adopt",
             "build",
-            "caches",
             "replay-swap",
             "reporting-unit",
         ],
@@ -1120,6 +1016,7 @@ if __name__ == "__main__":
         monitoring()
         if args.action == "configure-installed":
             managed_browser(args.user)
+            reporting_unit(args.user, Path(pwd.getpwnam(args.user).pw_dir) / "Desktop/py/tradebot")
     elif args.action == "reporting-unit":
         reporting_unit(args.user, root)
     elif args.action == "replay-swap":
@@ -1137,8 +1034,6 @@ if __name__ == "__main__":
             if (params / "enabled").read_text().strip() != "Y" or (params / "max_pool_percent").read_text().strip() != "8":
                 raise ValueError("The requested compressed swap pool did not activate")
             print("Verified an 8 percent compressed swap pool for this node and future boots.")
-    elif args.action == "caches":
-        market_inputs(args.user)
     elif args.action == "build":
         application_build(root, args.user)
     elif args.action == "tools":

@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from role import atomic
+from services import atomic
 
 
 def prepare(out, name, pilot, hosts):

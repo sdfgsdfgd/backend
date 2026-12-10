@@ -10,7 +10,7 @@ import subprocess
 import urllib.parse
 import urllib.request
 
-from role import STATE, atomic
+from services import STATE, atomic
 
 GUARD = Path("/etc/backend-fleet-tunnel-records")
 RECEIPT = STATE / "dns-before-tunnel.json"
