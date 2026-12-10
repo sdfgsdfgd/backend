@@ -1,5 +1,6 @@
 package net.sdfgsdfg.dashboard
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -33,5 +34,24 @@ class FleetHomeTest {
         onNodeWithText("New arrival").assertExists()
         onNodeWithContentDescription("Stale").assertExists()
         onNodeWithText("Last known · IP first seen 1m ago").assertExists()
+    }
+
+    @Test
+    fun addressAgeAdvancesWithServerTimeAndKeepsItsLastObservationWhenStale() = runComposeUiTest {
+        val summary = dashboardJson.decodeFromString<OpsSummaryDto>(
+            """{"generated_at_ms":3540000,"repos":[],"fleet":{"observed_at_ms":3540000,"nodes":[
+                {"id":"one","name":"North","ipv4":"192.0.2.10","primary":true,"online":true,
+                 "ip_since_ms":0,"ip_changed":true}]}}"""
+        )
+        val current = mutableStateOf(summary)
+        val lastPongAtMs = mutableStateOf<Long?>(null)
+        setContent { HomeTab(OpsLoadState.Ready(current.value), 1100.dp, lastPongAtMs = lastPongAtMs.value) }
+        onNodeWithText("IP changed 59m ago").assertExists()
+        runOnIdle { current.value = summary.copy(generatedAtMs = 3_600_000) }
+        onNodeWithText("IP changed 1h ago").assertExists()
+        runOnIdle { lastPongAtMs.value = 7_200_000 }
+        onNodeWithText("IP changed 2h ago").assertExists()
+        runOnIdle { current.value = current.value.copy(fleet = requireNotNull(summary.fleet).copy(stale = true)) }
+        onNodeWithText("Last known · IP changed 59m ago").assertExists()
     }
 }

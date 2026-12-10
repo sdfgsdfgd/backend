@@ -404,7 +404,7 @@ fun DashboardApp(
                                 }
                                 item(key = "tab-content") {
                                     when (tab) {
-                                        DashboardTab.Home -> HomeTab(loadState, pageWidth)
+                                        DashboardTab.Home -> HomeTab(loadState, pageWidth, lastPongAtMs = socketState.lastPongAtMs)
                                         DashboardTab.Ci -> CiTab(loadState, pageWidth)
                                         DashboardTab.Issues -> Box(
                                             modifier = Modifier

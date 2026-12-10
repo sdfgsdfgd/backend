@@ -67,7 +67,7 @@ import net.sdfgsdfg.data.model.RepoHealthDto
 import net.sdfgsdfg.data.model.TestRunSummaryDto
 
 @Composable
-internal fun HomeTab(loadState: OpsLoadState, pageWidth: Dp, modifier: Modifier = Modifier) {
+internal fun HomeTab(loadState: OpsLoadState, pageWidth: Dp, modifier: Modifier = Modifier, lastPongAtMs: Long? = null) {
     when (loadState) {
         OpsLoadState.Loading -> LoadingPanel(pageWidth, modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp))
         is OpsLoadState.Failed -> Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
@@ -81,14 +81,18 @@ internal fun HomeTab(loadState: OpsLoadState, pageWidth: Dp, modifier: Modifier 
         is OpsLoadState.Ready -> Column(modifier.fillMaxWidth()) {
             SummaryStrip(loadState.summary, pageWidth, modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp))
             RepoItems(loadState.summary.repos, loadState.summary.generatedAtMs, pageWidth)
-            loadState.summary.fleet?.let { NodesCard(it, pageWidth, Modifier.padding(horizontal = 12.dp)) }
+            loadState.summary.fleet?.let { fleet ->
+                val serverTimeMs = maxOf(loadState.summary.generatedAtMs, lastPongAtMs ?: 0L)
+                NodesCard(fleet, pageWidth, Modifier.padding(horizontal = 12.dp), serverTimeMs)
+            }
         }
     }
 }
 
 @Composable
-private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier = Modifier) {
+private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier = Modifier, serverTimeMs: Long = 0L) {
     val width = if (pageWidth < 980.dp) 500.dp else ((pageWidth - 44.dp) / 3).coerceAtLeast(310.dp)
+    val asOfMs = if (fleet.stale) fleet.observedAtMs else maxOf(fleet.observedAtMs, serverTimeMs)
     Column(
         modifier.padding(top = 12.dp).widthIn(max = width).fillMaxWidth()
             .glassSurface(RoundedCornerShape(8.dp), cyan, glowAlpha = 0.09f, borderAlpha = 0.32f).padding(12.dp),
@@ -112,7 +116,7 @@ private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier
                         PanelBadge(BadgeSpec(if (node.primary) "Primary" else "Standby", if (node.primary) cyan else muted, strong = node.primary))
                     }
                     Text(node.ipv4, color = text, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                    val minutes = ((fleet.observedAtMs - node.ipSinceMs).coerceAtLeast(0) / 60_000)
+                    val minutes = ((asOfMs - node.ipSinceMs).coerceAtLeast(0) / 60_000)
                     val age = when {
                         minutes >= 1440 -> "${minutes / 1440}d ${minutes % 1440 / 60}h"
                         minutes >= 60 -> "${minutes / 60}h"

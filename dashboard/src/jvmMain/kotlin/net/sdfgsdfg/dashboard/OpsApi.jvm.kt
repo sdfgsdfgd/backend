@@ -284,7 +284,9 @@ internal actual fun connectOpsSocket(
                                         lastPong.set(System.nanoTime())
                                         val latency = message.clientTimestamp?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
                                         EventQueue.invokeLater {
-                                            if (active.get() && socket.get() === webSocket) onState(OpsSocketState(OpsSocketStatus.CONNECTED, latency))
+                                            if (active.get() && socket.get() === webSocket) {
+                                                onState(OpsSocketState(OpsSocketStatus.CONNECTED, latency, lastPongAtMs = message.serverTimestamp))
+                                            }
                                         }
                                     } else {
                                         // DashboardApp hands this straight to its ordered coroutine inbox;
