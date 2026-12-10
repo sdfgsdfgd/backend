@@ -272,7 +272,10 @@ def peer_status(user, peer):
         return {"reachable": False, "offline": True}
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or "").lower()
-        offline = any(reason in detail for reason in ("timed out", "no route to host", "network is unreachable", "host is down"))
+        offline = any(reason in detail for reason in (
+            "timed out", "no route to host", "network is unreachable", "host is down",
+            "socksv5 error: network unreachable", "socksv5 error: host unreachable",
+        ))
         return {"reachable": False, "offline": offline}
     except (ValueError, OSError):
         return {"reachable": False, "offline": False}
