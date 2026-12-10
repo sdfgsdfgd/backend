@@ -76,14 +76,15 @@ def capture(out, home):
         if checksum(source / "release.json") != previous["release_sha256"]:
             raise ValueError("Staged release changed")
         files = json.loads((source / "release.json").read_bytes())["files"]
-        if INDEX not in files:
+        if INDEX in files:
+            if inventory(env) != json.loads((source / INDEX).read_bytes()):
+                raise ValueError("Installed environment differs from its staged software")
+            for name in (INDEX, ARCHIVE):
+                if checksum(source / name) != files[name]:
+                    raise ValueError("Staged Python software changed: " + name)
+                shutil.copyfile(source / name, out / name)
             return
-        if inventory(env) != json.loads((source / INDEX).read_bytes()):
-            raise ValueError("Standby Tradebot environment differs from its staged release")
-        for name in (INDEX, ARCHIVE):
-            if checksum(source / name) != files[name]:
-                raise ValueError("Staged Python software changed: " + name)
-            shutil.copyfile(source / name, out / name)
+    if not env.is_dir():
         return
     image = inventory(env)
     subprocess.run(["tar", "-C", str(env), "--hard-dereference", "--no-recursion", "-czf", str(out / ARCHIVE),
