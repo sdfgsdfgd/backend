@@ -1,5 +1,7 @@
 const heartbeatMs = 20_000;
-const ttl = 2 * heartbeatMs;
+// Four scheduled renewals fit before the host's three-second demotion margin.
+const leaseMs = 90_000;
+const addressTtlMs = 2 * heartbeatMs;
 const ok = (data, status = 200) => Response.json(data, {status, headers: {"Cache-Control": "no-store"}});
 const fail = (status, message) => { throw Object.assign(new Error(message), {status}); };
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -17,11 +19,11 @@ async function digest(value) {
 function snapshot(state, now) {
     const nodes = Object.values(state.nodes).map(n => ({
         id: n.id, name: n.name, ipv4: n.ipv4, primary: state.owner === n.id && now < state.expires,
-        online: now - n.seen < ttl, ip_since_ms: n.since, ip_changed: n.changed,
-        ipv4_until_ms: Math.min(n.seen + ttl, (n.seen4 ?? n.seen) + 3 * heartbeatMs),
-        ...(n.ipv6 && {ipv6:n.ipv6, ipv6_until_ms:Math.min(n.seen + ttl, n.seen6 + 3 * heartbeatMs)}),
+        online: now - n.seen < leaseMs, ip_since_ms: n.since, ip_changed: n.changed,
+        ipv4_until_ms: Math.min(n.seen + addressTtlMs, (n.seen4 ?? n.seen) + 3 * heartbeatMs),
+        ...(n.ipv6 && {ipv6:n.ipv6, ipv6_until_ms:Math.min(n.seen + addressTtlMs, n.seen6 + 3 * heartbeatMs)}),
     })).sort((a,b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-    return {observed_at_ms: now, nodes, home_node_id:state.home ?? null};
+    return {observed_at_ms: now, primary_until_ms:state.expires, nodes, home_node_id:state.home ?? null};
 }
 
 export class Fleet {
@@ -121,12 +123,12 @@ export class Fleet {
             state.expires = 0; state.owner = state.lastOwner = null;
         }
         const former = state.nodes[state.lastOwner];
-        const confirmedDown = former && now - former.seen >= ttl &&
+        const confirmedDown = former && now - former.seen >= leaseMs &&
             b.checked_owner === former.id && b.checked_term === state.term;
         const mayClaim = !state.owner && b.claim === true && (!former || former.id === b.id || confirmedDown);
         if (node.eligible && b.ready === true && (state.owner === b.id || mayClaim)) {
             if (!state.owner) { state.term++; state.owner = b.id; state.lastOwner = b.id; }
-            state.expires = now + ttl;
+            state.expires = now + leaseMs;
         }
         await save();
         const peers = Object.values(state.nodes).filter(n => n.id !== b.id).map(n => ({
