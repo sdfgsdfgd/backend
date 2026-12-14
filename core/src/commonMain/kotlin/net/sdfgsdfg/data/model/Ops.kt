@@ -51,6 +51,7 @@ data class FleetNodeDto(
     @SerialName("ipv4_until_ms") val ipv4UntilMs: Long = 0,
     val ipv6: String? = null,
     @SerialName("ipv6_until_ms") val ipv6UntilMs: Long = 0,
+    @SerialName("last_seen_ms") val lastSeenMs: Long? = null,
 )
 
 @Serializable
