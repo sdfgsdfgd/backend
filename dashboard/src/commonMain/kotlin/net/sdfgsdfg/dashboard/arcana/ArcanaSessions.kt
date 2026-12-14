@@ -1574,21 +1574,18 @@ private fun XArcanaRecipe(
                     ArcanaModelOption.byFamily.forEach { (family, choices) ->
                         if (family.transport == transport) key(family) {
                             val selected = settings.model.family == family
-                            val showEfforts = openFamily == family && choices.size > 1
+                            val showEfforts = openFamily == family
                             DropdownMenuItem(
                                 text = {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         Text(family.label, color = if (selected) Color(0xFFE2C77E) else Color(0xFFC4B8CF), fontSize = 11.sp)
                                         Text(
-                                            if (selected) settings.model.effortLabel ?: "◆" else if (showEfforts) "⌃" else if (choices.size > 1) "⌄" else "◇",
+                                            if (selected) settings.model.effortLabel else if (showEfforts) "⌃" else "⌄",
                                             color = muted, fontSize = 9.sp,
                                         )
                                     }
                                 },
-                                onClick = {
-                                    if (choices.size == 1) onSettingsChanged(settings.copy(model = choices.single()))
-                                    else openFamily = if (showEfforts) null else family
-                                },
+                                onClick = { openFamily = if (showEfforts) null else family },
                                 modifier = Modifier.height(30.dp),
                             )
                             if (showEfforts) FlowRow(
@@ -1601,7 +1598,7 @@ private fun XArcanaRecipe(
                                         val checked = option == settings.model
                                         val tone = if (checked) Color(0xFFF0D486) else muted
                                         Text(
-                                            option.effortLabel.orEmpty(), color = tone, fontSize = 9.sp,
+                                            option.effortLabel, color = tone, fontSize = 9.sp,
                                             modifier = Modifier.clip(shape)
                                                 .background(tone.copy(alpha = if (checked) 0.18f else 0.07f))
                                                 .selectable(checked, role = Role.RadioButton) { onSettingsChanged(settings.copy(model = option)) }

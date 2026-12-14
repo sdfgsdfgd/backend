@@ -3,6 +3,7 @@ package net.sdfgsdfg.data.model
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
@@ -19,13 +20,22 @@ import kotlinx.serialization.json.put
 // repo/process boundaries.
 class CoreDtoSerializationTest {
     @Test
-    fun defaultDeepSeekUsesAnApiRouteAndWebRemainsExplicit() {
+    fun deepSeekIsApiOnly() {
         for (wire in listOf("deepseek", "deepseek-instant", "deepseek-expert")) {
             val selected = requireNotNull(ArcanaModelOption.fromWire(wire))
             assertEquals("deepseek-flash:high", selected.wire)
             assertEquals(ArcanaTransport.API, selected.family.transport)
         }
-        assertEquals(ArcanaTransport.RPC, ArcanaModelOption.fromWire("deepseek-web")?.family?.transport)
+        assertNull(ArcanaModelOption.fromWire("deepseek-web"))
+        for (model in listOf("deepseek-flash", "deepseek-v4-pro")) {
+            for (effort in listOf("off", "low", "high", "max")) {
+                val selected = requireNotNull(ArcanaModelOption.fromWire("$model:$effort"))
+                assertEquals(ArcanaTransport.API, selected.family.transport)
+                assertEquals(model, selected.cliModel)
+                assertEquals(effort, selected.apiEffort)
+                assertNull(selected.pacingProvider)
+            }
+        }
     }
 
 	@Test
