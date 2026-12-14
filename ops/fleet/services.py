@@ -1,6 +1,8 @@
 """Install role gates in both systemd managers and manage the existing units as a group."""
 
 import argparse
+from contextlib import nullcontext
+import fcntl
 import grp
 import json
 import os
@@ -14,6 +16,7 @@ BASE = Path(__file__).resolve().parent
 RUN = Path("/run/backend-fleet")
 STATE = Path("/var/lib/backend-fleet")
 TARGET = "backend-fleet-primary.target"
+RESUME = RUN / "broker-resume"
 
 
 def atomic(path, data, mode=0o644):
@@ -138,22 +141,41 @@ def configure(user):
             ctl(user, "user", "daemon-reload")
 
 
-def change(user, active):
+def change(user, active, *, interrupted=False):
     gate = RUN / "primary"
     RUN.mkdir(mode=0o755, parents=True, exist_ok=True)
     if active:
-        if gate.exists():
-            return
-        atomic(gate, b"primary\n")
-        try:
-            for manager in ("system", "user"):
-                ctl(user, manager, "start", "--no-block", TARGET)
-        except subprocess.SubprocessError:
-            change(user, False)
-            raise
+        if not gate.exists():
+            atomic(gate, b"primary\n")
+            try:
+                for manager in ("system", "user"):
+                    ctl(user, manager, "start", "--no-block", TARGET)
+            except subprocess.SubprocessError:
+                change(user, False)
+                raise
+        # A confirmed renewal is also the retry clock. Broker checks run off the
+        # heartbeat thread, serialized by systemd and owned by Tradebot.
+        if (RESUME.is_file() and not (RUN / "funded").exists()
+                and not Path("/etc/backend-fleet-broker-fenced").exists()):
+            ctl(user, "system", "start", "--no-block", "backend-fleet-broker-resume.service", check=False)
     else:
-        for marker in ("primary", "ingress-ready", "funded", "broker-session", "broker-owner"):
-            (RUN / marker).unlink(missing_ok=True)
+        with ((STATE / "election.lock").open("a") if interrupted else nullcontext()) as lock:
+            if lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if not interrupted or (RUN / "funded").is_file():
+                    RESUME.unlink(missing_ok=True)
+                if (interrupted and gate.exists() and (RUN / "funded").is_file()
+                        and (RUN / "broker-session").is_file()
+                        and not Path("/etc/backend-fleet-broker-fenced").exists()
+                        and (RUN / "broker-owner").read_bytes() == (RUN / "node-id").read_bytes()):
+                    # Revoke the grant, retaining its provenance only. No unit accepts this as authority.
+                    os.replace(RUN / "funded", RESUME)
+                    os.utime(RESUME)
+            except OSError as exc:
+                print(f"Fleet broker recovery receipt unavailable: errno={exc.errno}", flush=True)
+            for marker in ("primary", "ingress-ready", "funded", "broker-session", "broker-owner"):
+                (RUN / marker).unlink(missing_ok=True)
         # Stopping the target propagates to its PartOf members, including timer-activated services.
         for manager in ("user", "system"):
             ctl(user, manager, "stop", "--no-block", TARGET)
@@ -208,6 +230,7 @@ def quiesce(user, checkpoint=None):
     if (STATE / "native-trading.json").exists():
         retained.update(n for units in old.values() for n in units if n.startswith("tradebot-"))
     # Freeze before stopping timers so pending activations cannot start a funded service.
+    RESUME.unlink(missing_ok=True)
     config = STATE / "config.json"
     if not config.is_file() or not json.loads(config.read_bytes()).get("managed"):
         configure(user)

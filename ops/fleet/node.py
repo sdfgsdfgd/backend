@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from services import BASE, RUN, STATE, atomic, change, configure
+from services import BASE, RESUME, RUN, STATE, atomic, change, configure
 
 CONFIG = STATE / "config.json"
 IDENTITY = STATE / "identity.json"
@@ -444,7 +444,7 @@ def run(*, deadline=0.0):
         notify("WATCHDOG=1")
         if deadline and t >= deadline:
             print("Fleet role withdrawn: no confirmed renewal before the local lease cutoff", flush=True)
-            change(config["user"], False)
+            change(config["user"], False, interrupted=config.get("elect", False))
             deadline = 0
         ready = (
             config.get("elect", False)
@@ -530,7 +530,7 @@ def run(*, deadline=0.0):
                 # Anchor the local watchdog before the request. Leave headroom for demotion.
                 deadline = sent + result["remaining_ms"] / 1000 - 3
                 if time.monotonic() >= deadline:
-                    change(config["user"], False)
+                    change(config["user"], False, interrupted=True)
                     deadline = 0
                 else:
                     with (STATE / "election.lock").open("a") as lock:
@@ -549,13 +549,13 @@ def run(*, deadline=0.0):
                             (RUN / "ingress-ready").unlink(missing_ok=True)
                             raise
             elif deadline or (config["managed"] and (RUN / "primary").exists()):
-                change(config["user"], False)
+                change(config["user"], False, interrupted=ready)
                 deadline = 0
         except (OSError, ValueError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
             print("Fleet heartbeat:", error, flush=True)
         if deadline and time.monotonic() >= deadline:
             print("Fleet role withdrawn: no confirmed renewal before the local lease cutoff", flush=True)
-            change(config["user"], False)
+            change(config["user"], False, interrupted=config.get("elect", False))
             deadline = 0
         # The process watchdog is local to systemd. Only the registry beat contacts the fleet.
         until = min(wake, deadline) if deadline else wake
@@ -608,8 +608,9 @@ def main():
     if args.action == "reload":
         return reload_controller()
     if args.action == "shutdown":
-        if cfg["managed"] and (RUN / "primary").exists():
-            change(cfg["user"], False)
+        failed = os.getenv("SERVICE_RESULT") in {"timeout", "watchdog", "exit-code", "signal", "core-dump", "oom-kill"}
+        if cfg["managed"] and ((RUN / "primary").exists() or RESUME.exists()):
+            change(cfg["user"], False, interrupted=failed and cfg.get("elect", False))
         return
     if args.action == "identity":
         print(json.dumps(identity(cfg)))
@@ -646,6 +647,8 @@ def main():
                 raise SystemExit("The node is serving. Switch ownership before staging a release.")
             cfg = load(CONFIG)
             cfg["elect"] = args.state == "eligible"
+            if not cfg["elect"]:
+                RESUME.unlink(missing_ok=True)
             write_json(CONFIG, cfg)
 
 
