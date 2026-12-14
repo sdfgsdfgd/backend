@@ -69,6 +69,16 @@ private val deploymentProfiles: Map<String, DeploymentProfile> = mapOf(
     "server-py" to DeploymentProfile(
         repoFullName = "sdfgsdfgd/server_py",
         commands = listOf(
+            // Provisioned nodes boot from a local release. Only the push path needs network access.
+            """if [ -f /run/backend-fleet/node-id ]; then
+                set -eu
+                [ -f /run/backend-fleet/primary ]
+                cd $SERVER_PY_REPO_DIR
+                git diff --quiet HEAD --
+                git fetch --quiet origin main
+                git merge --ff-only FETCH_HEAD
+                [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ]
+            fi""".trimIndent(),
             "XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart server_py.service",
             SERVER_PY_READY_CMD
         ),
@@ -139,8 +149,8 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
          * --------------------------
          * A push to server_py creates two independent webhook paths:
          *
-         * 1. server-py deploy: restart server_py.service; its systemd pre-start
-         *    syncs /home/x/Desktop/py/server_py to origin/main, then the deploy
+         * 1. server-py deploy: sync the fleet checkout and restart server_py.service.
+         *    Legacy nodes sync via systemd pre-start. Then the deploy
          *    waits for /tmp/server_py/server_py.sock.
          * 2. server-py-selftest: GitHub Actions asks this backend to run the
          *    live browser/gRPC selftest.
@@ -294,7 +304,7 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
             return
         }
         val command = profile.commands.single() + (requestId?.let { " $it" } ?: "")
-        broadcastRunStarted(opsSocketHub, "arcana", ARCANA_PYRAMID_RUN_LABEL, "Arcana full pyramid running on q.", ARCANA_INGEST_ARTIFACT_URL)
+        broadcastRunStarted(opsSocketHub, "arcana", ARCANA_PYRAMID_RUN_LABEL, "Arcana full pyramid running on the primary.", ARCANA_INGEST_ARTIFACT_URL)
         val stdoutLines = mutableListOf<String>()
         val stderrLines = mutableListOf<String>()
         val exit = webhookArcanaSmokeMutex.withLock {
@@ -328,12 +338,12 @@ private suspend fun ApplicationCall.processGitHubWebhook(targetOverride: String?
     webhookDeployMutex.withLock {
         if (matchedSlug == "server-py") {
             log("◆ server_py restart waiting for webhook-sensitive work", deploymentLog)
-            withWebhookRuntimeLock(onAcquired = { waitedMs ->
+            val ready = withWebhookRuntimeLock(onAcquired = { waitedMs ->
                 log("✓ server_py runtime lock acquired in ${waitedMs}ms", deploymentLog)
             }) {
-                for (command in profile.commands) runWebhookCommand(matchedSlug, command, deploymentLog)
+                profile.commands.all { runWebhookCommand(matchedSlug, it, deploymentLog) == 0 }
             }
-            runServerPyUnitTests(deploymentLog, opsSocketHub)
+            if (ready) runServerPyUnitTests(deploymentLog, opsSocketHub)
         } else {
             for (command in profile.commands) runWebhookCommand(matchedSlug, command, deploymentLog)
         }

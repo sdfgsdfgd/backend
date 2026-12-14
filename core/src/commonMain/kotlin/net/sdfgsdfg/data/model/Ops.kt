@@ -6,7 +6,7 @@ import kotlinx.serialization.json.JsonObject
 
 const val OPS_CAPABILITY_ISSUES_WRITE = "issues:write"
 const val OPS_CAPABILITY_SESSIONS_RUN = "sessions:run"
-const val ARCANA_PYRAMID_RUN_LABEL = "q arcana full pyramid"
+const val ARCANA_PYRAMID_RUN_LABEL = "arcana full pyramid"
 
 fun OpsViewerDto.canRunSessions() = OPS_CAPABILITY_SESSIONS_RUN in capabilities
 

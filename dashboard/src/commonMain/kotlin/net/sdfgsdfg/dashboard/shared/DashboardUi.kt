@@ -442,7 +442,7 @@ internal fun RepoHealthDto.arcanaLayerRuns(fillMissing: Boolean): List<TestRunSu
 internal fun TestRunSummaryDto.arcanaLayerKey(): String? {
     val text = "$label ${detail.orEmpty()}".lowercase()
     return when {
-        label == ARCANA_PYRAMID_RUN_LABEL -> "pyramid"
+        label.removePrefix("q ") == ARCANA_PYRAMID_RUN_LABEL -> "pyramid"
         label == "unit" || "unit pytest" in text || "/unit" in text -> "unit"
         label == "integration" || "deterministic baseline" in text || "/integration" in text -> "integration"
         label == "e2e" || "live e2e" in text || "/e2e" in text -> "e2e"

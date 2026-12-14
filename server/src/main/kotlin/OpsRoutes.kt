@@ -542,16 +542,11 @@ private fun opsSummary(
     val backendHistory = runHistory(historyFile)
     val backendIssues = repoIssues(backendRepo, "backend", githubIssues)
     val serverPyIssues = repoIssues(serverPyRepo, "server_py", githubIssues)
-    val backendCurrentRun = TestRunSummaryDto(
-        label = if (localPreview) "local preview" else "deploy gate",
-        status = OpsStatusDto.OK,
-        detail = if (localPreview) {
-            "Local health probes passed."
-        } else {
-            "verifyServer, verifyDashboard-if-needed, installServer, local smoke."
-        },
+    val backendLatestRun = if (localPreview) {
+        TestRunSummaryDto("local preview", OpsStatusDto.OK, detail = "Local health probes passed.")
+    } else backendHistory.firstOrNull() ?: TestRunSummaryDto(
+        "deploy gate", OpsStatusDto.UNKNOWN, detail = "No deployment recorded on this node.",
     )
-    val backendLatestRun = if (localPreview) backendCurrentRun else backendHistory.firstOrNull() ?: backendCurrentRun
     val arcanaLatestRun = arcanaIngest?.toRunSummary() ?: adopted?.let {
         TestRunSummaryDto(ARCANA_PYRAMID_RUN_LABEL, OpsStatusDto.UNKNOWN, detail = "Pending validation of ${it.take(8)}", headSha = it)
     }

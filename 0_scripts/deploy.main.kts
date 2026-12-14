@@ -68,7 +68,12 @@ val dockerCompose: String by lazy {
         else -> fail("Docker Compose is required for local foreground deploy.")
     }
 }
-val runningOnQ: Boolean by lazy { q("hostname -s 2>/dev/null || hostname").equals(qHost, ignoreCase = true) }
+val localArcana: Boolean by lazy {
+    if (File("/run/backend-fleet/node-id").isFile) {
+        check(File("/run/backend-fleet/primary").isFile) { "Arcana validation requires the fleet primary" }
+        true
+    } else q("hostname -s 2>/dev/null || hostname").equals(qHost, ignoreCase = true)
+}
 
 data class Result(val code: Int, val out: String)
 
@@ -217,7 +222,7 @@ fun publicSmoke() {
 }
 
 fun qRun(command: String, check: Boolean = true, quiet: Boolean = false): Result =
-    run(if (runningOnQ) command else "ssh $qHost ${command.shellQuote()}", check = check, quiet = quiet)
+    run(if (localArcana) command else "ssh $qHost ${command.shellQuote()}", check = check, quiet = quiet)
 
 fun qGitIdentity(directory: String): String = qRun(
     """cd $directory && state=dirty; test -n "${'$'}(git status --porcelain --untracked-files=normal)" || state=clean; printf '%s:%s:%s' "${'$'}(git rev-parse HEAD)" "${'$'}(git rev-parse HEAD^{tree})" "${'$'}state"""",
@@ -230,9 +235,10 @@ fun Map<String, String>.jsonObject(): String = entries.joinToString(prefix = "{"
     "${key.jsonString()}:${value.jsonString()}"
 }
 
-fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (!runningOnQ) {
-    require(adopted == null) { "Adoption validation runs on q" }
-    qRun("cd ~/Desktop/kotlin/backend && /home/x/.sdkman/candidates/kotlin/current/bin/kotlin $scriptPath arcana-smoke")
+fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (!localArcana) {
+    require(adopted == null) { "Adoption validation runs on the serving node" }
+    qRun("cd ~/Desktop/kotlin/backend && /home/x/.sdkman/candidates/kotlin/current/bin/kotlin $scriptPath arcana-smoke" +
+        (requestId?.let { " " + it.shellQuote() } ?: ""))
     Unit
 } else withRuntimeLock("Arcana validation") {
     if (adopted == null) {
@@ -258,7 +264,8 @@ fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (
 fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String = "$qArcanaDir/.venv") {
     val python = "$venv/bin/python"
     require(requestId == null || requestId.matches(Regex("[0-9a-f]{32}")))
-    log("◆", "q arcana full pyramid")
+    val host = System.getenv("FLEET_NODE_NAME") ?: q("hostname -s 2>/dev/null || hostname")
+    log("◆", "Arcana full pyramid on $host")
     fun evidenceIdentity() = qGitIdentity(qArcanaDir) to mapOf(
         "server_py" to qGitIdentity("~/Desktop/py/server_py"),
         "server_py/_4_models.py" to qGitBlob("~/Desktop/py/server_py", "_4_models.py"),
@@ -455,7 +462,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
         !clean -> "$testSummary; source/dependency worktree dirty"
         else -> testSummary
     }
-    val detail = "$summary on q @${head.take(7)}"
+    val detail = "$summary on $host @${head.take(7)}"
     val coverageField = coveragePct?.let { "\"coverage_pct\":${String.format(Locale.US, "%.1f", it)}" }
     fun layerPayload(result: LayerResult): String = listOfNotNull(
         "\"label\":${result.layer.label.jsonString()}",
@@ -467,7 +474,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
 
     val payload = listOfNotNull(
         "\"status\":${status.jsonString()}",
-        "\"label\":\"q arcana full pyramid\"",
+        "\"label\":\"arcana full pyramid\"",
         "\"timestamp_ms\":$startedAtMs",
         "\"duration_ms\":$durationMs",
         "\"detail\":${detail.jsonString()}",
@@ -479,8 +486,8 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
     ).joinToString(prefix = "{", postfix = "}")
     runDir.resolve("receipt.json").writeText(payload)
     qRun("curl -fsS -X POST http://127.0.0.1/api/ops/ingest/arcana -H 'Content-Type: application/json' --data-binary ${payload.shellQuote()}")
-    if (status != "OK") fail("q arcana full pyramid failed: ${results.joinToString("; ") { "${it.layer.label}: ${it.summary}" }}")
-    log("✓", "q arcana full pyramid passed: $summary")
+    if (status != "OK") fail("Arcana full pyramid failed on $host: $summary")
+    log("✓", "Arcana full pyramid passed on $host: $summary")
 }
 
 fun localTests() {
