@@ -146,7 +146,9 @@ private val backendFullSuiteArtifactLock = Any()
 private var backendFullSuiteArtifactCache: CachedTestArtifact? = null
 private const val githubWorkflowCacheMs = 10 * 60 * 1_000L
 private const val localRuntimeLabel = "local"
-private val linuxRuntimeLabel = System.getenv("FLEET_NODE_NAME")?.let { "remote $it" } ?: "remote"
+// Preserve the pre-fleet display label for unconfigured clients. It is never an SSH route.
+private val linuxRuntimeLabel = (System.getenv("FLEET_NODE_NAME") ?: System.getenv("FLEET_NODE_ID"))
+    ?.let { "remote $it" } ?: "remote q"
 private const val fleetPrimarySnapshot = "fleet:primary"
 private val macSshTarget = System.getenv("OPS_MAC_SSH_TARGET")?.takeIf { it.isNotBlank() }
 private const val peerSnapshotRefreshMs = 45_000L
