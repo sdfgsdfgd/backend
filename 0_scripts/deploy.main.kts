@@ -22,12 +22,11 @@ val service: String = "backend.service"
 val port: Int = 80
 val postgresPort: Int = 5432
 val javaHome: String = "/usr/lib/jvm/java-21-openjdk-amd64"
-val qHost: String = "q"
-val qArcanaCheckout: String = "~/Desktop/py/arcana"
-val qArcanaUnitTests: String = "z_tests_n_benchmarks/unit"
-val qArcanaIntegrationTests: String = "z_tests_n_benchmarks/integration"
-val qArcanaE2eTests: String = "z_tests_n_benchmarks/e2e"
-val qArcanaBenchmarkTests: String = "z_tests_n_benchmarks/benchmarks"
+val arcanaCheckout: String = "~/Desktop/py/arcana"
+val arcanaUnitTests: String = "z_tests_n_benchmarks/unit"
+val arcanaIntegrationTests: String = "z_tests_n_benchmarks/integration"
+val arcanaE2eTests: String = "z_tests_n_benchmarks/e2e"
+val arcanaBenchmarkTests: String = "z_tests_n_benchmarks/benchmarks"
 val arcanaIngestArtifactUrl: String = "/api/ops/artifacts/arcana-ingest.json"
 fun arcanaLayerArtifactUrl(label: String): String = "/api/ops/artifacts/arcana-$label.json"
 val root: File = File(".").canonicalFile
@@ -68,13 +67,6 @@ val dockerCompose: String by lazy {
         else -> fail("Docker Compose is required for local foreground deploy.")
     }
 }
-val localArcana: Boolean by lazy {
-    if (File("/run/backend-fleet/node-id").isFile) {
-        check(File("/run/backend-fleet/primary").isFile) { "Arcana validation requires the fleet primary" }
-        true
-    } else q("hostname -s 2>/dev/null || hostname").equals(qHost, ignoreCase = true)
-}
-
 data class Result(val code: Int, val out: String)
 
 class ScriptFailure(message: String) : RuntimeException(message)
@@ -221,28 +213,27 @@ fun publicSmoke() {
     smoke("public smoke", "https://sdfgsdfg.net/test")
 }
 
-fun qRun(command: String, check: Boolean = true, quiet: Boolean = false): Result =
-    run(if (localArcana) command else "ssh $qHost ${command.shellQuote()}", check = check, quiet = quiet)
-
-fun qGitIdentity(directory: String): String = qRun(
+fun gitIdentity(directory: String): String = run(
     """cd $directory && state=dirty; test -n "${'$'}(git status --porcelain --untracked-files=normal)" || state=clean; printf '%s:%s:%s' "${'$'}(git rev-parse HEAD)" "${'$'}(git rev-parse HEAD^{tree})" "${'$'}state"""",
     quiet = true,
 ).out.trim()
 
-fun qGitBlob(directory: String, path: String): String = qRun("cd $directory && git hash-object -- ${path.shellQuote()}", quiet = true).out.trim()
+fun gitBlob(directory: String, path: String): String = run("cd $directory && git hash-object -- ${path.shellQuote()}", quiet = true).out.trim()
 
 fun Map<String, String>.jsonObject(): String = entries.joinToString(prefix = "{", postfix = "}") { (key, value) ->
     "${key.jsonString()}:${value.jsonString()}"
 }
 
-fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (!localArcana) {
+fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (!File("/run/backend-fleet/node-id").isFile) {
     require(adopted == null) { "Adoption validation runs on the serving node" }
-    qRun("cd ~/Desktop/kotlin/backend && /home/x/.sdkman/candidates/kotlin/current/bin/kotlin $scriptPath arcana-smoke" +
-        (requestId?.let { " " + it.shellQuote() } ?: ""))
+    val remote = "cd ~/Desktop/kotlin/backend && exec ~/.sdkman/candidates/kotlin/current/bin/kotlin $scriptPath arcana-smoke" +
+        (requestId?.let { " " + it.shellQuote() } ?: "")
+    run("python3 ops/fleet/client.py primary bash -c ${remote.shellQuote()}")
     Unit
 } else withRuntimeLock("Arcana validation") {
+    check(File("/run/backend-fleet/primary").isFile) { "Arcana validation requires the fleet primary" }
     if (adopted == null) {
-        runArcanaLayers(qArcanaCheckout, requestId)
+        runArcanaLayers(arcanaCheckout, requestId)
     } else {
         require(adopted.matches(Regex("[0-9a-f]{40}")))
         val receipt = logs.resolve("arcana-revisions/$adopted/stable.json")
@@ -250,39 +241,39 @@ fun arcanaSmoke(adopted: String? = null, requestId: String? = null): Unit = if (
         val checkout = Files.createTempDirectory(home.resolve("Desktop/py").toPath(), "arcana-adopt-").toFile()
         val target = checkout.path.shellQuote()
         try {
-            qRun("git -C $qArcanaCheckout worktree add --detach $target $adopted")
-            val sameEnvironment = qRun("cd $qArcanaCheckout && cmp -s requirements.txt $target/requirements.txt && test -x .venv/bin/python",
+            run("git -C $arcanaCheckout worktree add --detach $target $adopted")
+            val sameEnvironment = run("cd $arcanaCheckout && cmp -s requirements.txt $target/requirements.txt && test -x .venv/bin/python",
                 check = false, quiet = true).code == 0
-            runArcanaLayers(target, venv = if (sameEnvironment) "$qArcanaCheckout/.venv" else "$target/.venv")
+            runArcanaLayers(target, venv = if (sameEnvironment) "$arcanaCheckout/.venv" else "$target/.venv")
         } finally {
-            qRun("git -C $qArcanaCheckout worktree remove --force $target", check = false)
+            run("git -C $arcanaCheckout worktree remove --force $target", check = false)
             Files.deleteIfExists(checkout.toPath())
         }
     }
 }
 
-fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String = "$qArcanaDir/.venv") {
+fun runArcanaLayers(arcanaDir: String, requestId: String? = null, venv: String = "$arcanaDir/.venv") {
     val python = "$venv/bin/python"
     require(requestId == null || requestId.matches(Regex("[0-9a-f]{32}")))
     val host = System.getenv("FLEET_NODE_NAME") ?: q("hostname -s 2>/dev/null || hostname")
     log("◆", "Arcana full pyramid on $host")
-    fun evidenceIdentity() = qGitIdentity(qArcanaDir) to mapOf(
-        "server_py" to qGitIdentity("~/Desktop/py/server_py"),
-        "server_py/_4_models.py" to qGitBlob("~/Desktop/py/server_py", "_4_models.py"),
-        "publisher_backend" to qGitIdentity("~/Desktop/kotlin/backend"),
-        "capability_ledger" to qGitBlob(qArcanaDir, "z_tests_n_benchmarks/ledgers/capability_contracts.json"),
+    fun evidenceIdentity() = gitIdentity(arcanaDir) to mapOf(
+        "server_py" to gitIdentity("~/Desktop/py/server_py"),
+        "server_py/_4_models.py" to gitBlob("~/Desktop/py/server_py", "_4_models.py"),
+        "publisher_backend" to gitIdentity("~/Desktop/kotlin/backend"),
+        "capability_ledger" to gitBlob(arcanaDir, "z_tests_n_benchmarks/ledgers/capability_contracts.json"),
     )
     val startedAtMs = System.currentTimeMillis()
     val (sourceStart, dependenciesStart) = evidenceIdentity()
     val head = sourceStart.substringBefore(':')
     // Snapshot identity lets backend enrich cases from the ledger without projecting later taxonomy changes onto this run.
-    val ledgerSha = qRun("cd $qArcanaDir && sha256sum z_tests_n_benchmarks/ledgers/capability_contracts.json", quiet = true)
+    val ledgerSha = run("cd $arcanaDir && sha256sum z_tests_n_benchmarks/ledgers/capability_contracts.json", quiet = true)
         .out.substringBefore(' ').trim().takeIf(String::isNotBlank)
     val started = System.nanoTime()
-    qRun(
+    run(
         """
         set -euo pipefail
-        cd $qArcanaDir
+        cd $arcanaDir
         if [ ! -x $python ]; then
           python3 -m venv $venv
           $python -m pip install --upgrade pip
@@ -291,10 +282,10 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
         $python -m pip show coverage >/dev/null 2>&1 || $python -m pip install coverage
         """.trimIndent(),
     )
-    val toolchain = qRun("cd $qArcanaDir && $python --version && $python -m pytest --version", quiet = true)
+    val toolchain = run("cd $arcanaDir && $python --version && $python -m pytest --version", quiet = true)
         .out.lineSequence().filter(String::isNotBlank).joinToString(" | ")
 
-    qRun("cd $qArcanaDir && $python -m coverage erase")
+    run("cd $arcanaDir && $python -m coverage erase")
 
     data class Layer(val label: String, val paths: String, val coverage: Boolean = false, val appendCoverage: Boolean = false)
     data class LayerCase(val scope: String?, val name: String, val status: String, val durationMs: Long?, val detail: String?)
@@ -358,7 +349,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
             val append = if (layer.appendCoverage) "--append " else ""
             """
             set -euo pipefail
-            cd $qArcanaDir
+            cd $arcanaDir
             xml=${'$'}(mktemp)
             set +e
             $python -m coverage run ${append}--source=. --omit='z_tests_n_benchmarks/*' -m pytest ${layer.paths} -q --junitxml "${'$'}xml"
@@ -372,7 +363,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
         } else {
             """
             set -euo pipefail
-            cd $qArcanaDir
+            cd $arcanaDir
             xml=${'$'}(mktemp)
             set +e
             $python -m pytest ${layer.paths} -q --junitxml "${'$'}xml"
@@ -384,18 +375,18 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
             exit ${'$'}rc
             """.trimIndent()
         }
-        val result = qRun("export ARCANA_VENV=$venv\n$command", check = false)
+        val result = run("export ARCANA_VENV=$venv\n$command", check = false)
         return LayerResult(layer, result.code, result.out, (System.nanoTime() - layerStarted) / 1_000_000)
     }
 
     val layers = listOf(
-        Layer("unit", qArcanaUnitTests, coverage = true),
-        Layer("integration", qArcanaIntegrationTests, coverage = true, appendCoverage = true),
-        Layer("e2e", qArcanaE2eTests),
-        Layer("benchmarks", qArcanaBenchmarkTests),
+        Layer("unit", arcanaUnitTests, coverage = true),
+        Layer("integration", arcanaIntegrationTests, coverage = true, appendCoverage = true),
+        Layer("e2e", arcanaE2eTests),
+        Layer("benchmarks", arcanaBenchmarkTests),
     )
     val results = layers.map(::runLayer)
-    val coveragePct = qRun("cd $qArcanaDir && $python -m coverage report --format=total", check = false, quiet = true)
+    val coveragePct = run("cd $arcanaDir && $python -m coverage report --format=total", check = false, quiet = true)
         .out
         .lineSequence()
         .mapNotNull { it.trim().removeSuffix("%").toDoubleOrNull()?.takeIf { pct -> pct in 0.0..100.0 } }
@@ -406,7 +397,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
     val evidenceStable = unchanged && clean
     val finishedAtMs = System.currentTimeMillis()
     val provenance = listOf(
-        "\"host\":${qRun("hostname -f 2>/dev/null || hostname", quiet = true).out.trim().jsonString()}",
+        "\"host\":${run("hostname -f 2>/dev/null || hostname", quiet = true).out.trim().jsonString()}",
         "\"started_at_ms\":$startedAtMs",
         "\"finished_at_ms\":$finishedAtMs",
         "\"source_start\":${sourceStart.jsonString()}",
@@ -444,7 +435,7 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
         ).joinToString(prefix = "{", postfix = "}")
         runDir.resolve(fileName).writeText(artifact)
         // Existing direct artifact consumers follow the currently adopted checkout.
-        if (qRun("cd $qArcanaCheckout && git rev-parse HEAD", quiet = true).out.trim() == head) {
+        if (run("cd $arcanaCheckout && git rev-parse HEAD", quiet = true).out.trim() == head) {
             val temp = Files.createTempFile(logs.toPath(), "arcana-layer-", ".tmp")
             try {
                 Files.writeString(temp, artifact)
@@ -485,7 +476,8 @@ fun runArcanaLayers(qArcanaDir: String, requestId: String? = null, venv: String 
         "\"provenance\":$provenance",
     ).joinToString(prefix = "{", postfix = "}")
     runDir.resolve("receipt.json").writeText(payload)
-    qRun("curl -fsS -X POST http://127.0.0.1/api/ops/ingest/arcana -H 'Content-Type: application/json' --data-binary ${payload.shellQuote()}")
+    check(File("/run/backend-fleet/primary").isFile) { "Fleet ownership changed before Arcana publication" }
+    run("curl -fsS -X POST http://127.0.0.1/api/ops/ingest/arcana -H 'Content-Type: application/json' --data-binary ${payload.shellQuote()}")
     if (status != "OK") fail("Arcana full pyramid failed on $host: $summary")
     log("✓", "Arcana full pyramid passed on $host: $summary")
 }

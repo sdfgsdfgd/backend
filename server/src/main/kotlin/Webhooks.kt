@@ -37,7 +37,7 @@ private val json = Json { ignoreUnknownKeys = true }
 private val arcanaSmokeWebhookSecret = System.getenv("ARCANA_SMOKE_WEBHOOK_SECRET")?.trim().takeIf { !it.isNullOrEmpty() }
 private val arcanaSmokeWebhookHeader = System.getenv("ARCANA_SMOKE_WEBHOOK_HEADER")?.trim()
     .takeIf { !it.isNullOrEmpty() } ?: "X-Arcana-Smoke-Secret"
-private const val SERVER_PY_REPO_DIR = "/home/x/Desktop/py/server_py"
+private const val SERVER_PY_REPO_DIR = "~/Desktop/py/server_py"
 private const val SERVER_PY_READY_CMD = "cd $SERVER_PY_REPO_DIR && timeout 180 venv/bin/python -c \"import grpc; channel=grpc.insecure_channel('unix:///tmp/server_py/server_py.sock'); grpc.channel_ready_future(channel).result(timeout=170); channel.close()\""
 private const val SERVER_PY_SELF_TEST_ARTIFACT_URL = "/api/ops/artifacts/server-py-selftest.json"
 private const val SERVER_PY_UNIT_ARTIFACT_URL = "/api/ops/artifacts/server-py-unit.json"
@@ -56,8 +56,13 @@ private val deploymentProfiles: Map<String, DeploymentProfile> = mapOf(
     "default" to DeploymentProfile(
         repoFullName = "sdfgsdfgd/backend",
         commands = listOf(
-            // systemd-run checks the executable before switching users. Resolve Kotlin as x inside the unit.
-            "sudo systemd-run --unit=backend-deploy-${'$'}(date +%s%N) --collect --property=User=x --property=Group=x --working-directory=/home/x/Desktop/kotlin/backend --setenv=JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 --setenv=PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:/home/x/.sdkman/candidates/kotlin/current/bin:/usr/bin:/bin /usr/bin/env kotlin /home/x/Desktop/kotlin/backend/0_scripts/deploy.main.kts deploy 2>&1",
+            // Resolve the private SDK inside the unit as the caller, after systemd switches users.
+            """sudo systemd-run --unit=backend-deploy-$(date +%s%N) --collect
+                --uid=$(id -u) --gid=$(id -g) --working-directory="$(pwd)"
+                --property=PartOf=backend-fleet-primary.target --property=ConditionPathExists=/run/backend-fleet/primary
+                --setenv=JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+                --setenv=PATH="/usr/lib/jvm/java-21-openjdk-amd64/bin:${'$'}HOME/.sdkman/candidates/kotlin/current/bin:/usr/bin:/bin"
+                /usr/bin/env kotlin 0_scripts/deploy.main.kts deploy 2>&1""".lines().joinToString(" ") { it.trim() },
         ),
     ),
     "frontend-next" to DeploymentProfile(
@@ -79,7 +84,7 @@ private val deploymentProfiles: Map<String, DeploymentProfile> = mapOf(
                 git merge --ff-only FETCH_HEAD
                 [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ]
             fi""".trimIndent(),
-            "XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart server_py.service",
+            "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart server_py.service",
             SERVER_PY_READY_CMD
         ),
     ),
@@ -90,7 +95,7 @@ private val deploymentProfiles: Map<String, DeploymentProfile> = mapOf(
     ),
     "arcana-smoke" to DeploymentProfile(
         commands = listOf(
-            "cd /home/x/Desktop/kotlin/backend && /home/x/.sdkman/candidates/kotlin/current/bin/kotlin /home/x/Desktop/kotlin/backend/0_scripts/deploy.main.kts arcana-smoke"
+            "~/.sdkman/candidates/kotlin/current/bin/kotlin 0_scripts/deploy.main.kts arcana-smoke"
         ),
     ),
 )

@@ -84,8 +84,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.abs
-import kotlin.time.Duration.Companion.minutes
-import kotlin.time.TimeSource
 
 private val opsJson = Json {
     ignoreUnknownKeys = true
@@ -93,8 +91,6 @@ private val opsJson = Json {
 }
 
 private val fleetSnapshotFile = File(System.getenv("FLEET_SNAPSHOT_FILE") ?: "/run/backend-fleet/nodes.json")
-private var nextFleetRead = TimeSource.Monotonic.markNow()
-private var cachedFleetSnapshot: FleetSnapshotDto? = null
 private var rosterVersion: Triple<File, FileTime, Any?>? = null
 private var rosterContents: FleetSnapshotDto? = null
 
@@ -109,15 +105,6 @@ internal fun readFleetSnapshot(file: File = fleetSnapshotFile): FleetSnapshotDto
         }
         rosterContents?.copy(stale = System.currentTimeMillis() - stat.lastModifiedTime().toMillis() > 40_000)
     }.getOrNull()
-
-@Synchronized
-private fun dashboardFleetSnapshot(): FleetSnapshotDto? {
-    if (nextFleetRead.hasPassedNow()) {
-        cachedFleetSnapshot = readFleetSnapshot() ?: cachedFleetSnapshot?.copy(stale = true)
-        nextFleetRead = TimeSource.Monotonic.markNow() + 2.minutes
-    }
-    return cachedFleetSnapshot
-}
 
 internal fun OpsSummaryDto.forViewer(viewer: OpsViewerDto) =
     if (fleet == null || viewer.role == "admin") this else copy(fleet = null)
@@ -159,10 +146,9 @@ private val backendFullSuiteArtifactLock = Any()
 private var backendFullSuiteArtifactCache: CachedTestArtifact? = null
 private const val githubWorkflowCacheMs = 10 * 60 * 1_000L
 private const val localRuntimeLabel = "local"
-private val linuxRuntimeLabel = "remote " + (System.getenv("FLEET_NODE_NAME") ?: "q")
-private const val macHostSnapshotUrl = "http://192.168.1.2/api/ops/host-snapshot"
-private const val qHostSnapshotUrl = "http://192.168.1.4/api/ops/host-snapshot"
-private val macSshTarget = System.getenv("OPS_MAC_SSH_TARGET")?.takeIf { it.isNotBlank() } ?: "x@192.168.1.2"
+private val linuxRuntimeLabel = System.getenv("FLEET_NODE_NAME")?.let { "remote $it" } ?: "remote"
+private const val fleetPrimarySnapshot = "fleet:primary"
+private val macSshTarget = System.getenv("OPS_MAC_SSH_TARGET")?.takeIf { it.isNotBlank() }
 private const val peerSnapshotRefreshMs = 45_000L
 private const val peerSnapshotFailBackoffMs = 45_000L
 private const val peerSnapshotStaleMs = 150_000L
@@ -566,7 +552,7 @@ private fun opsSummary(
 
     return OpsSummaryDto(
         generatedAtMs = System.currentTimeMillis(),
-        fleet = dashboardFleetSnapshot(),
+        fleet = readFleetSnapshot(),
         repos = listOf(
             RepoHealthDto(
                 id = "backend",
@@ -652,20 +638,23 @@ private fun TestRunSummaryDto.withPeerArtifactUrl(localPreview: Boolean): TestRu
 
 private fun peerHostSnapshot(localPreview: Boolean, http: HttpClient): OpsHostSnapshotDto? {
     val url = System.getenv("OPS_PEER_SNAPSHOT_URL") ?: when {
-        localPreview -> qHostSnapshotUrl
-        System.getenv("FLEET_NODE_ID") != null -> return null
-        else -> macHostSnapshotUrl
+        localPreview -> fleetPrimarySnapshot
+        macSshTarget != null -> "ssh:$localRuntimeLabel"
+        else -> return null
     }
     val now = System.currentTimeMillis()
     val previous = synchronized(peerSnapshotLock) { peerSnapshotCache?.takeIf { it.url == url } }
     if (previous != null && previous.nextAttemptAtMs > now) {
         return previous.snapshot?.takeIf { now - it.generatedAtMs <= peerSnapshotStaleMs }
     }
-    val fetched = fetchPeerHostSnapshot(url, http)
-    val snapshot = fetched.getOrNull()
-        ?: (if (!localPreview && url == macHostSnapshotUrl) sshMacProcessSnapshot() else null)
-        ?: previous?.snapshot?.takeIf { now - it.generatedAtMs <= peerSnapshotStaleMs }
-    val missed = fetched.isFailure && snapshot?.host != "ssh:$localRuntimeLabel"
+    val fetched = when (url) {
+        "ssh:$localRuntimeLabel" -> sshMacProcessSnapshot()
+        else -> fetchPeerHostSnapshot(url, http).getOrNull()
+    }
+    val snapshot = fetched ?: previous?.snapshot?.takeIf {
+        url != fleetPrimarySnapshot && now - it.generatedAtMs <= peerSnapshotStaleMs
+    }
+    val missed = fetched == null
     synchronized(peerSnapshotLock) {
         peerSnapshotCache = CachedPeerSnapshot(
             url = url,
@@ -678,6 +667,15 @@ private fun peerHostSnapshot(localPreview: Boolean, http: HttpClient): OpsHostSn
 }
 
 private fun fetchPeerHostSnapshot(url: String, http: HttpClient) = runCatching {
+    if (url == fleetPrimarySnapshot) {
+        val process = ProcessBuilder(
+            "python3", "ops/fleet/client.py", "primary", "curl", "-fsS", "--max-time", "4",
+            "http://127.0.0.1/api/ops/host-snapshot",
+        ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val body = process.inputStream.bufferedReader().use { it.readText() }
+        check(process.waitFor() == 0) { "Fleet primary snapshot unavailable" }
+        return@runCatching opsJson.decodeFromString<OpsHostSnapshotDto>(body)
+    }
     val request = HttpRequest.newBuilder(URI.create(url))
         .timeout(Duration.ofMillis(900))
         .header("Accept", "application/json")
@@ -843,7 +841,7 @@ private fun sshMacProcesses(): List<ProcessSnapshot> {
         "-o", "ControlMaster=auto",
         "-o", "ControlPersist=5m",
         "-o", "ControlPath=/tmp/sdfgsdfg-ops-mac-ssh-%r@%h:%p",
-        macSshTarget,
+        requireNotNull(macSshTarget),
         "ps -axo pid=,ppid=,lstart=,command= | grep -E 'arcana|codex|_0.py' || true",
     )
     val process = ProcessBuilder(command).redirectErrorStream(true).start()
@@ -1104,8 +1102,8 @@ private fun fullSuiteJobTitle(name: String) = when (name) {
 private fun fullSuiteJobMeaning(name: String) = when (name) {
     "local-tests" -> "Builds the server distribution, starts PostgreSQL and backend, then probes local tests and security metrics."
     "server-py-wire-dto", "server-py-contract-tests" -> "Protects backend serialization of the public server_py selftest JSON shape."
-    "server-py-live-selftest" -> "Runs the real q browser bridge canary and its live model selector audit."
-    "arcana-smoke" -> "Runs Arcana's unit, integration, E2E, and benchmark layers on q."
+    "server-py-live-selftest" -> "Checks the primary's browser bridge and live model picker."
+    "arcana-smoke" -> "Runs Arcana's unit, integration, E2E, and benchmark layers on the primary."
     "public-ingress" -> "Probes the public backend, ops summary, and dashboard shell through production ingress."
     "dashboard" -> "Runs dashboard JVM/Wasm tests and compiles its production web and desktop artifacts."
     else -> name.replace('-', ' ')

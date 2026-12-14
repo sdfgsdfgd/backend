@@ -10,6 +10,7 @@ import subprocess
 import re
 from uuid import UUID
 
+from client import PROFILE
 from node import api
 from services import atomic
 
@@ -195,7 +196,7 @@ def main():
             setattr(args, field, value)
     if not args.ssh_host:
         p.error("Supply --ssh-host with the new node's address reachable by fleet peers")
-    client = Path.home() / ".config/backend-fleet/client.json"
+    client = PROFILE
     if client.is_file() and json.loads(client.read_text())["registry"] != args.registry:
         p.error("The existing client profile uses a different registry")
     native = (
