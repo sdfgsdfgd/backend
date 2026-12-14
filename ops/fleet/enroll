@@ -59,7 +59,7 @@ packages)
     export DEBIAN_FRONTEND=noninteractive
     need=()
     if ! env PATH=/usr/local/bin:/usr/bin:/bin sh -c 'command -v node' >/dev/null; then need+=(nodejs); fi
-    for pkg in git gh curl rsync openssh-server xvfb xauth x11-utils openbox python3-venv python3-dev build-essential g++ cmake pkg-config libssl-dev libffi-dev openjdk-21-jdk-headless postgresql-17 prometheus prometheus-node-exporter prometheus-process-exporter ripgrep netcat-openbsd dnsutils iputils-ping unzip python3-pyatspi python3-xlib libatk-wrapper-java-jni at-spi2-core xdotool xclip imagemagick tesseract-ocr tesseract-ocr-eng; do
+    for pkg in git gh curl rsync zsh openssh-server xvfb xauth x11-utils openbox python3-venv python3-dev build-essential g++ cmake pkg-config libssl-dev libffi-dev openjdk-21-jdk-headless postgresql-17 prometheus prometheus-node-exporter prometheus-process-exporter ripgrep netcat-openbsd dnsutils iputils-ping unzip python3-pyatspi python3-xlib libatk-wrapper-java-jni at-spi2-core xdotool xclip imagemagick tesseract-ocr tesseract-ocr-eng; do
         if [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null || true) != ii* ]]; then need+=("$pkg"); fi
     done
     if [[ $(dpkg-query -W -f='${Version}' grafana 2>/dev/null || true) != 12.3.3 ]]; then need+=(grafana=12.3.3); fi

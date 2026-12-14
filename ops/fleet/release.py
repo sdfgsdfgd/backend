@@ -582,7 +582,7 @@ def inventory(user):
     for owner, path, access in MONITOR_STORAGE:
         if not Path(path).is_dir() or subprocess.run(["runuser", "-u", owner, "--", "test", access, path]).returncode:
             report["missing"].append(owner + " access to " + path)
-    packages = "git gh curl rsync ripgrep openssh-server google-chrome-stable openjdk-21-jdk-headless postgresql-17 grafana loki promtail prometheus prometheus-node-exporter prometheus-process-exporter".split()
+    packages = "git gh curl rsync zsh ripgrep openssh-server google-chrome-stable openjdk-21-jdk-headless postgresql-17 grafana loki promtail prometheus prometheus-node-exporter prometheus-process-exporter".split()
     display = home / ".config/systemd/user/server_py.service.d/95-backend-fleet-release.conf"
     if display.is_file() and "/usr/local/lib/backend-fleet/browser-session" in display.read_text():
         packages += ["xvfb", "openbox", "xauth"]
