@@ -18,6 +18,16 @@ import kotlinx.serialization.json.put
 // tests, not generic serialization coverage; keep them only for DTOs that cross
 // repo/process boundaries.
 class CoreDtoSerializationTest {
+    @Test
+    fun defaultDeepSeekUsesAnApiRouteAndWebRemainsExplicit() {
+        for (wire in listOf("deepseek", "deepseek-instant", "deepseek-expert")) {
+            val selected = requireNotNull(ArcanaModelOption.fromWire(wire))
+            assertEquals("deepseek-flash:high", selected.wire)
+            assertEquals(ArcanaTransport.API, selected.family.transport)
+        }
+        assertEquals(ArcanaTransport.RPC, ArcanaModelOption.fromWire("deepseek-web")?.family?.transport)
+    }
+
 	@Test
 	fun opsStatusUsesOneStableWorstFirstOrder() {
 		assertEquals(OpsStatusDto.UNKNOWN, emptyList<OpsStatusDto>().worstStatus())

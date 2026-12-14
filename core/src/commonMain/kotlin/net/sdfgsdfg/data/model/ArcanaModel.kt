@@ -10,8 +10,8 @@ enum class ArcanaModelFamily(
     LATEST("latest", "Latest", ArcanaTransport.RPC),
     GPT_62("6.2", "GPT-6.2", ArcanaTransport.RPC),
     GPT_6("6", "GPT-6", ArcanaTransport.RPC),
-    GPT_56("5.6", "GPT-5.6 Sol", ArcanaTransport.RPC),
-    DEEPSEEK_WEB("deepseek", "DeepSeek · DeepThink", ArcanaTransport.RPC),
+    GPT_56("5.6", "GPT-5.6", ArcanaTransport.RPC),
+    DEEPSEEK_WEB("deepseek-web", "DeepSeek Web", ArcanaTransport.RPC),
     DEEPSEEK_FLASH("deepseek-flash", "DeepSeek Flash", ArcanaTransport.API),
     DEEPSEEK_PRO("deepseek-v4-pro", "DeepSeek V4 Pro", ArcanaTransport.API),
 }
@@ -50,7 +50,7 @@ class ArcanaModelOption private constructor(
         val default: ArcanaModelOption = byWire.getValue("latest-pro")
 
         fun fromWire(value: String?): ArcanaModelOption? = when (value) {
-            "deepseek-expert", "deepseek-instant" -> byWire["deepseek"]
+            "deepseek", "deepseek-expert", "deepseek-instant" -> byWire["deepseek-flash:high"]
             else -> value?.let(byWire::get)
         }
     }

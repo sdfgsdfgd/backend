@@ -12,6 +12,33 @@ import kotlin.test.Test
 @OptIn(ExperimentalTestApi::class)
 class FleetHomeTest {
     @Test
+    fun primaryBadgeTracksLeaseAndReassignmentByNodeId() = runComposeUiTest {
+        val current = mutableStateOf(dashboardJson.decodeFromString<OpsSummaryDto>(
+            """{"generated_at_ms":1000,"repos":[],"fleet":{"observed_at_ms":1000,"primary_until_ms":2000,"nodes":[
+                {"id":"one","name":"East","ipv4":"192.0.2.1","primary":true,"online":true,"ip_since_ms":0,"ip_changed":false},
+                {"id":"two","name":"West","ipv4":"192.0.2.2","primary":false,"online":false,"ip_since_ms":0,"ip_changed":false}]}}"""
+        ))
+        val pong = mutableStateOf(1000L)
+        setContent { HomeTab(OpsLoadState.Ready(current.value), 1100.dp, lastPongAtMs = pong.value) }
+        onNodeWithText("Primary").assertExists()
+        onNodeWithText("Offline").assertExists()
+        onNodeWithText("Standby").assertDoesNotExist()
+        runOnIdle { pong.value = 2000L }
+        onNodeWithText("Last primary").assertExists()
+        onNodeWithText("Primary").assertDoesNotExist()
+        runOnIdle {
+            val fleet = requireNotNull(current.value.fleet)
+            current.value = current.value.copy(fleet = fleet.copy(
+                observedAtMs = 2000L, primaryUntilMs = 5000L,
+                nodes = fleet.nodes.map { it.copy(primary = it.id == "two", online = true) },
+            ))
+        }
+        onNodeWithText("Primary").assertExists()
+        onNodeWithText("Standby").assertExists()
+        onNodeWithText("Last primary").assertDoesNotExist()
+    }
+
+    @Test
     fun homeDisplaysEnrolledHostsWithTheirActualRolesAndAddressAges() = runComposeUiTest {
         val summary = dashboardJson.decodeFromString<OpsSummaryDto>(
             """{"generated_at_ms":120000000,"repos":[],"fleet":{"observed_at_ms":120000000,

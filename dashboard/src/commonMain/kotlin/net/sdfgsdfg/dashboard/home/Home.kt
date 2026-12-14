@@ -92,7 +92,8 @@ internal fun HomeTab(loadState: OpsLoadState, pageWidth: Dp, modifier: Modifier 
 @Composable
 private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier = Modifier, serverTimeMs: Long = 0L) {
     val width = if (pageWidth < 980.dp) 500.dp else ((pageWidth - 44.dp) / 3).coerceAtLeast(310.dp)
-    val asOfMs = if (fleet.stale) fleet.observedAtMs else maxOf(fleet.observedAtMs, serverTimeMs)
+    val stale = fleet.stale || fleet.primaryUntilMs?.let { it > 0 && serverTimeMs >= it } == true
+    val asOfMs = if (stale) fleet.observedAtMs else maxOf(fleet.observedAtMs, serverTimeMs)
     Column(
         modifier.padding(top = 12.dp).widthIn(max = width).fillMaxWidth()
             .glassSurface(RoundedCornerShape(8.dp), cyan, glowAlpha = 0.09f, borderAlpha = 0.32f).padding(12.dp),
@@ -103,17 +104,24 @@ private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier
         fleet.nodes.forEachIndexed { index, node -> key(node.id) {
             if (index > 0) Spacer(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
             val light = when {
-                fleet.stale -> OpsStatusDto.UNKNOWN
+                stale -> OpsStatusDto.UNKNOWN
                 node.online -> OpsStatusDto.OK
                 else -> OpsStatusDto.FAIL
             }
-            val state = when { fleet.stale -> "Stale"; node.online -> "Online"; else -> "Offline" }
+            val state = when { stale -> "Stale"; node.online -> "Online"; else -> "Offline" }
+            val primary = node.primary && node.online && !stale
+            val role = when {
+                primary -> "Primary"
+                stale -> if (node.primary) "Last primary" else "Stale"
+                !node.online -> "Offline"
+                else -> "Standby"
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.semantics { contentDescription = state }) { StatusDot(light) }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(node.name, Modifier.weight(1f), color = text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        PanelBadge(BadgeSpec(if (node.primary) "Primary" else "Standby", if (node.primary) cyan else muted, strong = node.primary))
+                        PanelBadge(BadgeSpec(role, if (primary) cyan else muted, strong = primary))
                     }
                     Text(node.ipv4, color = text, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                     val minutes = ((asOfMs - node.ipSinceMs).coerceAtLeast(0) / 60_000)
@@ -123,7 +131,7 @@ private fun NodesCard(fleet: FleetSnapshotDto, pageWidth: Dp, modifier: Modifier
                         else -> "${minutes}m"
                     }
                     val since = if (node.ipChanged) "IP changed" else "IP first seen"
-                    Text(if (fleet.stale) "Last known · $since $age ago" else "$since $age ago", color = muted, fontSize = 11.sp)
+                    Text(if (stale || !node.online) "Last known · $since $age ago" else "$since $age ago", color = muted, fontSize = 11.sp)
                 }
             }
         } }

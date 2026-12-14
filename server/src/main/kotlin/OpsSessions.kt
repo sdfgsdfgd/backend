@@ -31,6 +31,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import net.sdfgsdfg.data.model.OpsAgentDto
 import net.sdfgsdfg.data.model.OpsArcanaModeDto
+import net.sdfgsdfg.data.model.ArcanaModelFamily
 import net.sdfgsdfg.data.model.ArcanaModelOption
 import net.sdfgsdfg.data.model.OpsPacingProfileDto
 import net.sdfgsdfg.data.model.OpsSessionActionDto
@@ -627,7 +628,9 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
                 OpsArcanaModeDto.GENERAL -> add("--general")
             }
             if (model != null) {
-                addAll(listOf("--model", model.cliModel))
+                if (model.family == ArcanaModelFamily.DEEPSEEK_WEB) {
+                    addAll(listOf("--rpc", "--model", "deepseek"))
+                } else addAll(listOf("--model", model.cliModel))
                 model.apiEffort?.let { addAll(listOf("--api", "--thinking-effort", it)) }
             }
             if (model?.apiEffort == null) {

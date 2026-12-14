@@ -128,7 +128,7 @@ jobs:
         run: python3 .github/scripts/server_py_live_selftest.py
 
   # ---------------------------------------------------------------------------
-  # arcana-smoke: asks backend to run q-local Arcana full pyramid and publish JSON.
+  # Arcana runs on the elected primary and publishes a receipt for this request.
   # ---------------------------------------------------------------------------
   arcana-smoke:
     name: all-tests / arcana-smoke

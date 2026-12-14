@@ -36,6 +36,7 @@ data class FleetSnapshotDto(
     val nodes: List<FleetNodeDto>,
     val stale: Boolean = false,
     @SerialName("home_node_id") val homeNodeId: String? = null,
+    @SerialName("primary_until_ms") val primaryUntilMs: Long? = null,
 )
 
 @Serializable
