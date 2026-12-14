@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from services import BASE, RESUME, RUN, STATE, atomic, change, configure
+from services import BASE, BROKER, RESUME, RUN, STATE, atomic, change, configure, ctl
 
 CONFIG = STATE / "config.json"
 IDENTITY = STATE / "identity.json"
@@ -500,7 +500,8 @@ def run(*, deadline=0.0):
                     write_json(RUN / "ssh.json", {"checked_at": time.time(), "peers": verified_peers}, 0o644)
                 peer_job = None
             # Verify enrollment and changed keys. Established peers use only the registry heartbeat.
-            pending = [p["id"] for p in result["peers"] if p["id"] in online
+            paired = BROKER.is_file()
+            pending = [p["id"] for p in result["peers"] if not paired and p["id"] in online
                        and not verified_peers.get(p["id"], {}).get("reachable")]
             if pending and peer_job is None and t >= retry_ssh_at:
                 def check(ids=pending, user=config["user"], generation=peers_hash):
@@ -511,16 +512,20 @@ def run(*, deadline=0.0):
             if ready and known_managed and not result["owner"]:
                 claim = not last_owner or last_owner == identity_["id"]
                 if not claim and last_owner not in online:
-                    # A stopped application or watcher on a reachable peer is not a device failure.
-                    notify("WATCHDOG=1")
-                    claim = peer_status(config["user"], last_owner)["offline"]
+                    # A commissioned pair expires access to the broker API in the kernel.
+                    # The registry rechecks the previous term and last accepted beat atomically.
+                    if paired:
+                        claim = last_owner == load(BROKER)["peer"]
+                    else:
+                        notify("WATCHDOG=1")
+                        claim = peer_status(config["user"], last_owner)["offline"]
                 if claim:
                     body.update(claim=True, checked_owner=last_owner, checked_term=result["term"])
                     sent = time.monotonic()
                     result = api(config, "beat", body, identity_["token"], lease_deadline=deadline)
                     last_owner = result.get("last_owner")
                     wake = sent + interval
-            write_json(RUN / "nodes.json", result["snapshot"], 0o644)
+            write_json(RUN / "nodes.json", {**result["snapshot"], "term": result["term"]}, 0o644)
             owner = result["owner"]
             term = result["term"]
             if ready and owner and owner != identity_["id"]:
@@ -538,7 +543,7 @@ def run(*, deadline=0.0):
                         if not load(CONFIG)["elect"]:
                             deadline = 0
                             continue
-                        change(config["user"], True)
+                        change(config["user"], True, deadline=deadline)
                     if (not (RUN / "ingress-ready").exists() and Path("/etc/backend-fleet/tunnel.yml").is_file()
                             and probe("http://127.0.0.1/_fleet/ready", b"ready")
                             and probe("http://127.0.0.1:3300/api/health", b'"ok"')):
@@ -551,6 +556,10 @@ def run(*, deadline=0.0):
             elif deadline or (config["managed"] and (RUN / "primary").exists()):
                 change(config["user"], False, interrupted=ready)
                 deadline = 0
+            elif paired and ready and owner and owner == load(BROKER)["peer"]:
+                # Only the standby pulls. systemd coalesces overlapping requests and
+                # the transfer never runs on the heartbeat thread.
+                ctl(config["user"], "system", "start", "--no-block", "backend-fleet-broker-sync.service", check=False)
         except (OSError, ValueError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
             print("Fleet heartbeat:", error, flush=True)
         if deadline and time.monotonic() >= deadline:

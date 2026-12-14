@@ -17,6 +17,7 @@ RUN = Path("/run/backend-fleet")
 STATE = Path("/var/lib/backend-fleet")
 TARGET = "backend-fleet-primary.target"
 RESUME = RUN / "broker-resume"
+BROKER = STATE / "broker.json"
 
 
 def atomic(path, data, mode=0o644):
@@ -141,10 +142,40 @@ def configure(user):
             ctl(user, "user", "daemon-reload")
 
 
-def change(user, active, *, interrupted=False):
+def broker_lease(deadline):
+    """Guard new and established local IB API connections even if the controller stalls."""
+    remaining = int((deadline - time.monotonic()) * 1000) - 1000
+    if deadline and remaining <= 0:
+        raise RuntimeError("Broker lease too short")
+    # One transaction replaces just this lease. Gateway's own connection drain stays independent.
+    table = "inet backend_fleet_broker"
+    rules = [
+        f"add table {table}",
+        f"add set {table} permitted {{ type inet_service; flags timeout; }}",
+        f"flush set {table} permitted",
+        f"add chain {table} access {{ type filter hook input priority -20; policy accept; }}",
+        f"flush chain {table} access",
+        f'add rule {table} access iifname "lo" tcp dport @permitted return',
+        f'add rule {table} access iifname "lo" tcp dport 4001 reject with tcp reset',
+    ]
+    if deadline:
+        rules.append(f"add element {table} permitted {{ 4001 timeout {remaining}ms }}")
+    subprocess.run(["/usr/sbin/nft", "-f", "-"], input="\n".join(rules) + "\n", text=True, check=True, timeout=1)
+
+
+def change(user, active, *, interrupted=False, deadline=0.0):
     gate = RUN / "primary"
     RUN.mkdir(mode=0o755, parents=True, exist_ok=True)
     if active:
+        if BROKER.is_file():
+            if not deadline:
+                raise ValueError("A confirmed lease is required for a commissioned broker")
+            broker_lease(deadline)
+            broker = json.loads(BROKER.read_bytes())
+            if not (RUN / "funded").exists() and not broker.get("hold"):
+                term = json.loads((RUN / "nodes.json").read_bytes())["term"]
+                atomic(RESUME, json.dumps({"owner": broker["owner"], "term": term},
+                                          sort_keys=True).encode(), 0o644)
         if not gate.exists():
             atomic(gate, b"primary\n")
             try:
@@ -163,9 +194,9 @@ def change(user, active, *, interrupted=False):
             if lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                if not interrupted or (RUN / "funded").is_file():
+                if BROKER.is_file() or not interrupted or (RUN / "funded").is_file():
                     RESUME.unlink(missing_ok=True)
-                if (interrupted and gate.exists() and (RUN / "funded").is_file()
+                if (not BROKER.is_file() and interrupted and gate.exists() and (RUN / "funded").is_file()
                         and (RUN / "broker-session").is_file()
                         and not Path("/etc/backend-fleet-broker-fenced").exists()
                         and (RUN / "broker-owner").read_bytes() == (RUN / "node-id").read_bytes()):
@@ -176,6 +207,12 @@ def change(user, active, *, interrupted=False):
                 print(f"Fleet broker recovery receipt unavailable: errno={exc.errno}", flush=True)
             for marker in ("primary", "ingress-ready", "funded", "broker-session", "broker-owner"):
                 (RUN / marker).unlink(missing_ok=True)
+            if BROKER.is_file():
+                (RUN / "trading-delegated").unlink(missing_ok=True)
+                try:
+                    broker_lease(0)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"Local broker grant will expire at its previous cutoff: {exc}", flush=True)
         # Stopping the target propagates to its PartOf members, including timer-activated services.
         for manager in ("user", "system"):
             ctl(user, manager, "stop", "--no-block", TARGET)
