@@ -8,7 +8,7 @@
   "user": {
     "start": ["server_py.service", "frontend_leo.service", "arcana-issues-sync.timer", "arcana-issues-sync.path"],
     "guard": ["arcana-issues-sync.service", "frontend.service", "backend.service"],
-    "session": ["tradebot-.timer", "tradebot-es-schedule.service", "tradebot-gold-schedule.service", "tradebot-mcl-schedule.service", "tradebot-gold-trading.target", "tradebot-mcl-trading.target", "tradebot-ib-gateway.service", "tradebot-ib-gateway-login.service", "tradebot-ib-gateway-ensure.service", "tradebot-ib-preflight.service"],
+    "session": ["tradebot-.timer", "tradebot-gold-trading.target", "tradebot-mcl-trading.target", "tradebot-ib-gateway.service", "tradebot-ib-gateway-login.service", "tradebot-ib-gateway-ensure.service", "tradebot-ib-preflight.service"],
     "funded": ["tradebot-.service", "tradebot-.path", "tradebot-live.target"]
   }
 }
