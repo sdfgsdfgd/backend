@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -12,8 +13,11 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import select
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -25,6 +29,9 @@ from services import BASE, RUN, STATE, atomic, change, configure
 
 CONFIG = STATE / "config.json"
 IDENTITY = STATE / "identity.json"
+BEAT_CONNECT_SEC = 7.5
+BEAT_READ_SEC = 10.0
+NOTIFY_SOCKET = os.getenv("NOTIFY_SOCKET")
 
 
 def as_user(user, args, **kwargs):
@@ -47,18 +54,60 @@ def user_dir(user):
     return Path(pwd.getpwnam(user).pw_dir) / ".ssh/backend-fleet"
 
 
-def api(config, action, payload, token, family=socket.AF_INET):
+def api(config, action, payload, token, family=socket.AF_INET, *, lease_deadline=0.0):
     url = urllib.parse.urlsplit(config["registry"])
     if url.scheme != "https" or url.username or url.password:
         raise ValueError("Fleet registry requires HTTPS")
-    conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=2.5)
+    beat = action == "beat"
+    conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=BEAT_CONNECT_SEC if beat else 2.5)
+    start = time.monotonic()
+    stage = "dns"
+    timings = {}
+    stats = None
+    ray = None
+
+    def expired(*_):
+        if lease_deadline and time.monotonic() >= lease_deadline:
+            raise RuntimeError("ownership deadline")
+        raise RuntimeError("heartbeat phase deadline")
+
+    def budget(seconds):
+        # Bound the whole phase, including repeated reads. A slow reply must
+        # never buy another second of ownership or starve systemd's watchdog.
+        notify("WATCHDOG=1")
+        if lease_deadline:
+            seconds = min(seconds, lease_deadline - time.monotonic())
+        if seconds <= 0:
+            expired()
+        signal.setitimer(signal.ITIMER_REAL, seconds)
 
     def connect(address, timeout, source_address=None):
+        nonlocal stage, stats
         ips = socket.getaddrinfo(*address, family=family, type=socket.SOCK_STREAM)
-        return socket.create_connection(ips[0][4][:2], timeout, source_address)
+        timings["dns"] = round((time.monotonic() - start) * 1000)
+        stage = "tcp"
+        sock = socket.create_connection(ips[0][4][:2], timeout, source_address)
+        timings["tcp"] = round((time.monotonic() - start) * 1000)
+        stage = "tls"
+        if beat:
+            # TLS and the HTTP reader can close the original descriptor on error.
+            try:
+                stats = sock.dup()
+            except OSError:
+                pass
+        return sock
 
     conn._create_connection = connect
+    if beat:
+        previous = signal.signal(signal.SIGALRM, expired)
     try:
+        if beat:
+            budget(BEAT_CONNECT_SEC)
+            conn.connect()
+            timings["tls"] = round((time.monotonic() - start) * 1000)
+            stage = "send"
+            budget(BEAT_READ_SEC)
+            conn.sock.settimeout(BEAT_READ_SEC)
         conn.request(
             "POST",
             url.path.rstrip("/") + "/" + action,
@@ -70,15 +119,49 @@ def api(config, action, payload, token, family=socket.AF_INET):
                 "User-Agent": "backend-fleet/1.0",
             },
         )
+        stage = "headers"
+        if beat:
+            timings["sent"] = round((time.monotonic() - start) * 1000)
+            budget(BEAT_READ_SEC + 2)
         response = conn.getresponse()
+        timings["headers"] = round((time.monotonic() - start) * 1000)
+        ray = response.getheader("CF-Ray")
+        stage = "body"
         data = json.loads(response.read(512 * 1024))
+        stage = "http"
         if response.status != 200:
             raise RuntimeError(
                 f"{action} returned HTTP {response.status}: {data.get('error', 'request failed')}"
             )
+        stage = "complete"
         return data
     finally:
-        conn.close()
+        try:
+            if beat:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+                notify("WATCHDOG=1")
+                ms = round((time.monotonic() - start) * 1000)
+                if stage != "complete" or ms >= 2500:
+                    error = sys.exc_info()[1] if stage != "complete" else None
+                    code = getattr(error, "errno", None)
+                    tcp = {}
+                    if stats is not None:
+                        try:
+                            # Linux tcp_info at offsets 24, 68 and 100. No addresses or payloads.
+                            info = stats.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+                            tcp = dict(zip(("unacked", "rtt_us", "total_retrans"),
+                                           struct.unpack_from("=24xI40xI28xI", info)))
+                        except (AttributeError, OSError, struct.error):
+                            pass
+                    print("Fleet request:", json.dumps(dict(
+                        stage=stage, elapsed_ms=ms, at_ms=timings, family=family.name, ray=ray, tcp=tcp,
+                        error=type(error).__name__ if error else None, errno=errno.errorcode.get(code, code),
+                    )), flush=True)
+        finally:
+            if stats is not None:
+                stats.close()
+            conn.close()
 
 
 def identity(config):
@@ -240,7 +323,7 @@ def probe(url, expected, timeout=2):
 
 
 def notify(message):
-    dest = os.getenv("NOTIFY_SOCKET")
+    dest = NOTIFY_SOCKET
     if dest:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
             s.sendto(message.encode(), dest.replace("@", "\0", 1) if dest.startswith("@") else dest)
@@ -281,12 +364,67 @@ def peer_status(user, peer):
         return {"reachable": False, "offline": False}
 
 
-def run():
+def reload_controller():
+    """Transfer supervision inside this unit after a fresh, unchanged role observation."""
+    if os.getppid() != 1 or not NOTIFY_SOCKET:
+        raise RuntimeError("Only systemd may reload the fleet controller")
+    old = int(os.environ["MAINPID"])
+    previous = os.pidfd_open(old)
+
+    def main_pid():
+        return int(subprocess.check_output(
+            ["systemctl", "show", "-p", "MainPID", "--value", "fleet-node.service"], timeout=1
+        ))
+
+    with (STATE / "election.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        config = load(CONFIG)
+        snapshot = load(RUN / "nodes.json")
+        age = time.time() - snapshot["observed_at_ms"] / 1000
+        remaining = snapshot["primary_until_ms"] / 1000 - time.time()
+        owners = [n["id"] for n in snapshot["nodes"] if n["primary"] and n["online"]]
+        active = (RUN / "primary").exists()
+        if (not config["managed"] or not config["elect"] or not (STATE / "release.json").is_file()
+                or len(owners) != 1 or (owners[0] == load(IDENTITY)["id"]) != active
+                or not 0 <= age <= 5 or not 60 <= remaining <= 90 or main_pid() != old):
+            raise RuntimeError("Reload requires a fresh, consistent fleet lease")
+        # Give the successor only part of the existing lease for its first renewal.
+        deadline = time.monotonic() + 30 if active else 0.0
+        # Reparent the waiting controller to PID 1 before transferring supervision.
+        reader, writer = os.pipe()
+        relay = os.fork()
+        if not relay:
+            child = os.fork()
+            if child:
+                os.write(writer, str(child).encode())
+                os._exit(0)
+            os.close(reader)
+            os.close(writer)
+        else:
+            os.close(writer)
+            os.waitpid(relay, 0)
+            child = int(os.read(reader, 32))
+            os.close(reader)
+            notify(f"MAINPID={child}")
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                if main_pid() == child:
+                    signal.pidfd_send_signal(previous, signal.SIGTERM)
+                    return
+                time.sleep(0.05)
+            raise RuntimeError("Systemd did not take ownership of the successor")
+    # The old controller stays in charge until systemd confirms the switch.
+    if not select.select([previous], [], [], 5)[0] or main_pid() != os.getpid():
+        raise RuntimeError("Controller handoff incomplete")
+    os.close(previous)
+    return run(deadline=deadline)
+
+
+def run(*, deadline=0.0):
     identity_ = load(IDENTITY)
     RUN.mkdir(mode=0o755, exist_ok=True)
     atomic(RUN / "node-id", (identity_["id"] + "\n").encode())
     peers_hash = None
-    deadline = 0.0
     last_owner = None
     term = 0
     interval = 5.0  # A registry from before cadence negotiation still has a 15-second timeout.
@@ -294,16 +432,18 @@ def run():
     peer_job = None
     verified_peers = {}
     retry_ssh_at = 0.0
-    known_managed = False
+    known_managed = bool(deadline)
     misses = 0
     ipv6_next = False
     retry_ipv6_at = 0.0
+    print(f"Fleet heartbeat setup={BEAT_CONNECT_SEC:g}s read={BEAT_READ_SEC:g}s bounded by lease", flush=True)
     notify("READY=1")
     while True:
         t = time.monotonic()
         config = load(CONFIG)
         notify("WATCHDOG=1")
         if deadline and t >= deadline:
+            print("Fleet role withdrawn: no confirmed renewal before the local lease cutoff", flush=True)
             change(config["user"], False)
             deadline = 0
         ready = (
@@ -328,12 +468,14 @@ def run():
             sent = time.monotonic()
             use_ipv6 = ipv6_next and t >= retry_ipv6_at
             try:
-                result = api(config, "beat", body, identity_["token"], socket.AF_INET6 if use_ipv6 else socket.AF_INET)
-            except (OSError, RuntimeError):
+                result = api(config, "beat", body, identity_["token"], socket.AF_INET6 if use_ipv6 else socket.AF_INET,
+                             lease_deadline=deadline)
+            except (OSError, RuntimeError, http.client.HTTPException):
                 if not use_ipv6:
                     raise
                 retry_ipv6_at = t + 3600
-                result = api(config, "beat", body, identity_["token"])
+                result = api(config, "beat", body, identity_["token"], lease_deadline=deadline)
+                print("Fleet heartbeat confirmed over IPv4 after IPv6 failed", flush=True)
             ipv6_next = not use_ipv6
             interval = result.get("heartbeat_ms", 5000) / 1000
             wake = t + interval
@@ -375,7 +517,7 @@ def run():
                 if claim:
                     body.update(claim=True, checked_owner=last_owner, checked_term=result["term"])
                     sent = time.monotonic()
-                    result = api(config, "beat", body, identity_["token"])
+                    result = api(config, "beat", body, identity_["token"], lease_deadline=deadline)
                     last_owner = result.get("last_owner")
                     wake = sent + interval
             write_json(RUN / "nodes.json", result["snapshot"], 0o644)
@@ -409,9 +551,10 @@ def run():
             elif deadline or (config["managed"] and (RUN / "primary").exists()):
                 change(config["user"], False)
                 deadline = 0
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
             print("Fleet heartbeat:", error, flush=True)
         if deadline and time.monotonic() >= deadline:
+            print("Fleet role withdrawn: no confirmed renewal before the local lease cutoff", flush=True)
             change(config["user"], False)
             deadline = 0
         # The process watchdog is local to systemd. Only the registry beat contacts the fleet.
@@ -437,6 +580,7 @@ def main():
     sub.add_parser("identity")
     sub.add_parser("join")
     sub.add_parser("run")
+    sub.add_parser("reload")
     sub.add_parser("shutdown")
     sub.add_parser("status")
     sub.add_parser("keys").add_argument("socks_port", type=int)
@@ -457,8 +601,12 @@ def main():
     if args.action == "keys":
         return reconcile_keys(json.load(sys.stdin), args.socks_port)
     cfg = load(CONFIG)
+    # Only the controller should notify systemd. Do not pass its socket to helpers.
+    os.environ.pop("NOTIFY_SOCKET", None)
     if args.action == "run":
         return run()
+    if args.action == "reload":
+        return reload_controller()
     if args.action == "shutdown":
         if cfg["managed"] and (RUN / "primary").exists():
             change(cfg["user"], False)
