@@ -56,8 +56,8 @@ private val deploymentProfiles: Map<String, DeploymentProfile> = mapOf(
     "default" to DeploymentProfile(
         repoFullName = "sdfgsdfgd/backend",
         commands = listOf(
-            // Schedule deploy outside backend.service so the live backend stays up while the new build verifies.
-            "sudo systemd-run --unit=backend-deploy-${'$'}(date +%s%N) --collect --property=User=x --property=Group=x --working-directory=/home/x/Desktop/kotlin/backend --setenv=JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 --setenv=PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:/home/x/.sdkman/candidates/kotlin/current/bin:/usr/bin:/bin /home/x/.sdkman/candidates/kotlin/current/bin/kotlin /home/x/Desktop/kotlin/backend/0_scripts/deploy.main.kts deploy 2>&1",
+            // systemd-run checks the executable before switching users. Resolve Kotlin as x inside the unit.
+            "sudo systemd-run --unit=backend-deploy-${'$'}(date +%s%N) --collect --property=User=x --property=Group=x --working-directory=/home/x/Desktop/kotlin/backend --setenv=JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 --setenv=PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:/home/x/.sdkman/candidates/kotlin/current/bin:/usr/bin:/bin /usr/bin/env kotlin /home/x/Desktop/kotlin/backend/0_scripts/deploy.main.kts deploy 2>&1",
         ),
     ),
     "frontend-next" to DeploymentProfile(
