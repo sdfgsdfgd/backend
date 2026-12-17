@@ -146,6 +146,7 @@ def main():
     p.add_argument("--profile", type=Path, default=Path.home() / ".config/backend-fleet/rollout.json")
     p.add_argument("--socks-port", type=int)
     p.add_argument("--replay-swap-gib", type=int, help="Verify this total swap capacity and configure bounded zswap on this node")
+    p.add_argument("--storage", action="store_true", help="Install retention on a staged replica without changing its role")
     p.add_argument("--git-access", nargs="+", metavar="OWNER/REPO")
     p.add_argument(
         "--seed", help="Trusted SSH host holding the private service release and dedicated tunnel bundle"
@@ -179,6 +180,14 @@ def main():
     if args.seed and args.observe:
         p.error("In-place observation does not reinstall existing workloads")
     stage = ".local/share/backend-fleet/stage"
+    if args.storage:
+        if not args.release_sha256:
+            p.error("Storage requires the pinned rollout profile or --release-sha256")
+        stage += "/storage"
+        remote(args.host, "mkdir", "-p", "-m", "700", stage)
+        files = [BASE / name for name in ("enroll", "services.py", "storage.py")]
+        subprocess.run(["rsync", "-a", *files, f"{args.host}:{stage}/"], check=True)
+        return remote(args.host, "sudo", "-n", stage + "/enroll", "storage", args.release_sha256)
     remote(
         args.host,
         "sh",

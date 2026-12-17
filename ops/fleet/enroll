@@ -106,6 +106,9 @@ replay-swap)
     minimum=${1:?requested total swap in GiB}; shift
     exec python3 "$src/release.py" replay-swap . --minimum-swap-gib "$minimum" "$@"
     ;;
+storage)
+    exec python3 -B "$src/storage.py" install "$user" "${1:?pinned rollout manifest SHA-256 required}"
+    ;;
 verify|tools|audit|adopt|monitoring|configure-installed)
     exec python3 "$src/release.py" "$action" "${1:-.}" --user "$user"
     ;;
