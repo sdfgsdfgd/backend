@@ -533,6 +533,8 @@ def run(*, deadline=0.0):
                 wake = min(wake, sent + result["remaining_ms"] / 1000 + 0.05)
             if owner == identity_["id"] and ready:
                 # Anchor the local watchdog before the request. Leave headroom for demotion.
+                if deadline and time.monotonic() >= deadline:
+                    raise RuntimeError("renewal arrived after the local lease cutoff")
                 deadline = sent + result["remaining_ms"] / 1000 - 3
                 if time.monotonic() >= deadline:
                     change(config["user"], False, interrupted=True)
@@ -562,6 +564,12 @@ def run(*, deadline=0.0):
                 ctl(config["user"], "system", "start", "--no-block", "backend-fleet-broker-sync.service", check=False)
         except (OSError, ValueError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
             print("Fleet heartbeat:", error, flush=True)
+            # A link can recover between the last scheduled beat and withdrawal.
+            # Leave two seconds for a reply, still bounded by the original lease.
+            retry_at = time.monotonic() + 2
+            if retry_at + 2 <= deadline <= wake:
+                wake = retry_at
+                print("Fleet renewal retry in 2s before the existing cutoff", flush=True)
         if deadline and time.monotonic() >= deadline:
             print("Fleet role withdrawn: no confirmed renewal before the local lease cutoff", flush=True)
             change(config["user"], False, interrupted=config.get("elect", False))
