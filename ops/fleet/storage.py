@@ -241,29 +241,37 @@ class Retention:
         for target in targets:
             self.remove(target, "workspaces")
 
+    @staticmethod
+    def commissioned_at_ns():
+        """Only retire a migration after the receiving node has been funded."""
+        if (all((RUN / name).is_file() for name in ("primary", "broker-session", "broker-owner", "funded"))
+                and (RUN / "broker-owner").read_bytes() == (RUN / "node-id").read_bytes()):
+            return (RUN / "funded").stat().st_mtime_ns
+        return 0
+
     def archives(self, pin):
-        # Keep the installed and staged releases, the operator's seed, and its immediate predecessor.
+        # Keep installed, staged and rollout releases. The donor holds historical versions.
         creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
         receipts = [read(creds / name) for name in ("release", "staged")]
         keep = {Path(r["source"]).resolve() for r in receipts}
         releases = sorted((FLEET / "releases").glob("*/release.json"), key=lambda f: f.stat().st_mtime_ns)
         seed = next(f for f in releases if hashlib.sha256(f.read_bytes()).hexdigest() == pin)
         old = releases[:releases.index(seed)]
-        candidates = [f for f in old[:-1] if f.parent not in keep]
+        candidates = [f for f in old if f.parent not in keep]
         journals = FLEET / "journals"
         market = FLEET / "market"
         pairs = [(f, market / f.parent.name / "market.json") for f in journals.glob("handover-*/journals.json")
                  if read(f).get("warm") is False and (market / f.parent.name / "market.json").is_file()]
-        verify = []
-        if pairs:
+        commissioned = self.commissioned_at_ns()
+        if pairs and commissioned:
             latest = max(pairs, key=lambda pair: read(pair[0])["captured_at"])
-            before = len(candidates)
+            if any(f.stat().st_ctime_ns >= commissioned for f in latest):
+                return
+            # Retire the complete pair together, including older warm inputs, after peer verification.
             for newest in latest:
-                group = newest.parent.parent
-                candidates.extend(f for f in group.glob(f"*/{newest.name}")
-                                  if read(f)["captured_at"] < read(newest)["captured_at"])
-            if len(candidates) > before:
-                verify.extend(latest)
+                candidates.extend(f for f in newest.parent.parent.glob(f"*/{newest.name}")
+                                  if f.stat().st_ctime_ns < commissioned
+                                  and read(f)["captured_at"] <= read(newest)["captured_at"])
             prefetch = market / ("prefetch-" + latest[0].parent.name)
             if prefetch.is_dir():
                 files = read(latest[1])["files"]
@@ -286,13 +294,15 @@ class Retention:
                f'test "$(cat /run/backend-fleet/node-id)" = {peer} && cd ~/.local/share/backend-fleet'
                ' && exec ionice -c3 nice -n19 sha256sum -c --status -']
         checks = {}
-        for manifest in candidates + verify:
+        for manifest in candidates:
             folder = manifest.parent
             sealed = manifest.read_bytes()
             entries = {folder / k: v for k, v in json.loads(sealed)["files"].items()}
             if not entries:
                 raise ValueError(f"Empty archive {folder}")
             entries[manifest] = hashlib.sha256(sealed).hexdigest()
+            if folder.parent in (journals, market) and any(p.lstat().st_ctime_ns >= commissioned for p in entries):
+                return
             if set(entries) != {p for p in folder.rglob("*") if not p.is_dir()} or any(
                 p.resolve() != p or not p.is_file() or not re.fullmatch("[0-9a-f]{64}", h)
                 or any(c in str(p) for c in "\n\r\\")
@@ -310,6 +320,8 @@ class Retention:
                 d.stat().st_ctime > self.now for f in candidates for d in (f.parent, *f.parent.rglob("*/"))
             ):
                 raise ValueError("Archive changed during verification")
+        if self.commissioned_at_ns() != commissioned or any(f.parent in self.busy for f in candidates):
+            return
         for manifest in candidates:
             self.remove(manifest.parent, manifest.parent.parent.name)
 
