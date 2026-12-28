@@ -2,10 +2,15 @@ package net.sdfgsdfg.dashboard
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -237,29 +242,52 @@ internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
 internal fun XVoicePanel(
     voice: XVoice, speak: String, enabled: Boolean, onToggle: () -> Unit, onCancel: () -> Unit,
 ) {
-    Column(
-        Modifier.fillMaxWidth().background(Color(0x9910121E), RoundedCornerShape(17.dp)).padding(horizontal = 10.dp),
-    ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (voice.recordingNow) {
-                Text("Listening · ${voice.elapsed}s / ${VOICE_CLIP_SECONDS}s", color = Color(0xFFE5EAF4), fontSize = 12.sp)
-            } else if (voice.message.isNotEmpty()) {
-                Text(voice.message, Modifier.weight(1f), fontSize = 12.sp, color = Color(0xFFE1CFFF), maxLines = 2)
-            }
-            if (!voice.busy) {
-                TextButton(onClick = onToggle, enabled = enabled || voice.recordingNow || voice.hasRetry) {
-                    Text(when {
-                        voice.recordingNow -> "Transcribe"
-                        voice.hasRetry -> "Retry clip"
-                        else -> "Dictate"
-                    }, color = Color(0xFF94F0DE))
+    val shape = RoundedCornerShape(22.dp)
+    val lavender = Color(0xFFC7AFDA)
+    val gold = Color(0xFFE1BF85)
+    val listening = voice.recordingNow
+    Box(Modifier.fillMaxWidth().padding(bottom = 10.dp), contentAlignment = Alignment.Center) {
+        Row(
+            Modifier.widthIn(max = 540.dp).background(Color(0x9A100D19), shape)
+                .border(1.dp, lavender.copy(alpha = if (listening) .27f else .14f), shape)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (listening || enabled && voice.message.isBlank()) {
+                Row(
+                    Modifier.then(if (listening) Modifier else Modifier.clickable(role = Role.Button, onClick = onToggle))
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Canvas(Modifier.size(16.dp)) {
+                        val energy = voice.spectrum.level.takeIf { listening } ?: 0f
+                        for (i in 0..4) {
+                            val x = size.width * (.10f + .20f * i)
+                            val half = size.height * (if (listening) .075f + energy * (.35f - .10f * kotlin.math.abs(2 - i))
+                                else .36f - .12f * kotlin.math.abs(2 - i))
+                            drawLine(if (energy > .62f) gold else lavender, Offset(x, center.y-half),
+                                Offset(x, center.y+half), 1.6.dp.toPx(), StrokeCap.Round)
+                        }
+                    }
+                    Text(if (listening) "Listening" else "Dictate", fontSize = 12.sp, color = Color(0xFFE6DCED))
+                    val seconds = voice.elapsed
+                    Text(if (listening) "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')} / ${VOICE_CLIP_SECONDS / 60}:00" else "Ctrl Space",
+                        color = lavender.copy(alpha = .79f), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 }
+            } else if (voice.message.isNotBlank()) {
+                Text(voice.message, Modifier.weight(1f, fill = false).padding(10.dp),
+                    fontSize = 12.sp, color = lavender, maxLines = 2)
             }
-            if (!voice.active && !voice.hasRetry && speak.isNotBlank()) {
-                TextButton(onClick = { voice.speak(speak) }) { Text("Read aloud", color = Color(0xFFF7D494)) }
-            }
-            if (voice.active || voice.hasRetry) {
-                TextButton(onClick = onCancel) { Text("Cancel", color = Color(0xFFFFADBF)) }
+            if (voice.hasRetry) Text("Retry clip", Modifier.clickable(role = Role.Button, onClick = onToggle).padding(10.dp),
+                color = gold, fontSize = 12.sp)
+            if (voice.active || voice.hasRetry || voice.message.isNotBlank()) {
+                Text(if (voice.active || voice.hasRetry) "Cancel" else "Dismiss",
+                    Modifier.clickable(role = Role.Button, onClick = onCancel).padding(10.dp),
+                    color = lavender, fontSize = 12.sp)
+            } else if (speak.isNotBlank()) {
+                Text("Read aloud", Modifier.clickable(role = Role.Button) { voice.speak(speak) }.padding(10.dp),
+                    color = gold, fontSize = 12.sp)
             }
         }
     }

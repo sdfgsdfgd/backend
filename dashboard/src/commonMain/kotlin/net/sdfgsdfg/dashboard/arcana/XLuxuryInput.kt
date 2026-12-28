@@ -313,8 +313,10 @@ internal fun XLuxuryInput(
                     .graphicsLayer {
                         val deformation = liquidDeformation.value
                         alpha = if (actionLabel != null) 1f else xLiquidActionContentAlpha(liquidMotion.travel.value)
-                        scaleX = deformation.scaleX
-                        scaleY = deformation.scaleY
+                        if (mode != XComposerMode.AUDIO) {
+                            scaleX = deformation.scaleX
+                            scaleY = deformation.scaleY
+                        }
                     }
                     .clickable(enabled = actionEnabled && (actionLabel != null || mode != XComposerMode.IDLE)) {
                         if (mode == XComposerMode.AUDIO) onAudioToggle() else onSend()
@@ -329,9 +331,8 @@ internal fun XLuxuryInput(
                     when {
                         contentMode == XComposerMode.AUDIO -> Text(
                             "Finish",
-                            color = Color(0xFFD3A5E8),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
+                            color = Color(0xFFE9CAF9),
+                            fontSize = 12.sp,
                         )
                         label == null -> XSendGlyph(Color.White.copy(alpha = if (enabled) 0.82f else 0.24f))
                         else -> Text(label, color = Color(0xFFEAD59A).copy(alpha = if (enabled) 0.96f else 0.38f), fontSize = 11.sp)

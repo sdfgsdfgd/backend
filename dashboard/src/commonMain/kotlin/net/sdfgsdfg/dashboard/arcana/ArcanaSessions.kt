@@ -82,6 +82,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -268,6 +269,7 @@ private data class XInputUi(
     val action: String? = null,
     val actionColor: Color = Color.Transparent,
     val enabled: Boolean = true,
+    val canDictate: Boolean = false,
     val notice: XSyncUiState? = null,
     val detail: String? = null,
     val choices: List<XInputChoice> = emptyList(),
@@ -678,13 +680,13 @@ internal fun ArcanaSessionsTab(
             action = if (!connected) "Reconnect" else if (canRetry) "Retry" else input.action,
             actionColor = if (canRetry) Color(0xFF856321) else input.actionColor,
             enabled = if (input.choices.isNotEmpty()) input.enabled else canRetry || (input.enabled && composerNotice == null),
+            canDictate = connected && !tracking && !inputSent && pendingStart == null && input.choices.isEmpty() &&
+                (phase == XPhase.WORKSPACE || phase == XPhase.SESSION && !runtimeView.ticket && (live || canResume)),
             notice = composerNotice,
             detail = if (!connected) socketState.detail else if (phase == XPhase.WORKSPACE && workspaceStatus.stage == XSyncStage.ERROR)
                 workspaceStatus.message else null,
         )
     }
-    val canDictate = connected && !tracking && !inputSent && pendingStart == null && inputUi.choices.isEmpty() &&
-        (phase == XPhase.WORKSPACE || phase == XPhase.SESSION && !runtimeView.ticket && (live || canResume))
     val replayGap = runtimeView.replayGap
     val sessionStatus = XSyncUiState(
         stage = when {
@@ -1015,7 +1017,11 @@ internal fun ArcanaSessionsTab(
                 sessions = event.sessions
                 sessionScope = currentSelectedRepo?.let { it.id to selectedAgent }
                 workspaceRebindAttempted = false
-                sessionMessage = if (sessions.isEmpty()) "No ${selectedAgent.label} sessions in this workspace" else "${sessions.size} resumable ${selectedAgent.label} sessions"
+                sessionMessage = when (sessions.size) {
+                    0 -> "No ${selectedAgent.label} sessions in this workspace"
+                    1 -> "1 resumable ${selectedAgent.label} session"
+                    else -> "${sessions.size} resumable ${selectedAgent.label} sessions"
+                }
                 selectedSessionKey = selectedSessionKey
                     ?.takeIf { key -> event.sessions.any { it.xKey == key } }
                     ?: event.sessions.firstOrNull { it.sessionId == nativeSessionCursor }?.xKey
@@ -1339,7 +1345,7 @@ internal fun ArcanaSessionsTab(
                     true
                 } else false
                 Key.Spacebar -> when {
-                    (!canDictate && !voice.recordingNow) || voice.busy -> false
+                    (!inputUi.canDictate && !voice.recordingNow) || voice.busy -> false
                     spacePress != null -> true
                     !modified && !voice.recordingNow && !voice.hasRetry -> {
                         spacePress = XSpacePress(query)
@@ -1443,14 +1449,6 @@ internal fun ArcanaSessionsTab(
                         "${if (arcana.auto) "Automatic" else "Manual"} · ${if (arcana.sandbox) "Sandbox" else "Direct edits"} · ${if (arcana.indexSync) "Sync indexes" else "Skip indexing"}",
                         fontSize = 11.sp, color = muted, maxLines = 1)
                 }
-            } else if (inputUi.choices.isEmpty() && !tracking) {
-                val revision = sessionLedger.presentationRevision(runtimeId)
-                val response = remember(runtimeId, revision) {
-                    sessionLedger.lastOrNull { it.runtimeId == runtimeId && it.structured?.type == "agent_response" }
-                        ?.structured?.payload?.let { it.field("text").ifBlank { it.field("summary") } }.orEmpty()
-                }
-                XVoicePanel(voice, query.text.ifBlank { response }, canDictate,
-                    ::toggleVoice, voice::cancel)
             }
             AnimatedVisibility(
                 visible = activeSessions.isNotEmpty(),
@@ -2224,7 +2222,10 @@ private fun XRightStage(
         if (arcanaSubmitting && projection.activity != null) onArcanaActivityObserved()
     }
     LaunchedEffect(phase, windowFocused, inputUi.choices.isEmpty()) {
-        if (windowFocused && inputUi.choices.isEmpty()) runCatching { inputFocusRequester.requestFocus() }
+        if (windowFocused && inputUi.choices.isEmpty()) {
+            withFrameNanos { }
+            runCatching { inputFocusRequester.requestFocus() }
+        }
     }
     val inputBias = animateFloatAsState(
         if (phase == XPhase.REPOSITORIES) 0.62f else 1f,
@@ -2331,6 +2332,11 @@ private fun XRightStage(
                     }
                 }
             } else {
+                val revision = sessionLedger.presentationRevision(runtimeId)
+                val response = remember(runtimeId, revision) {
+                    sessionLedger.lastOrNull { it.runtimeId == runtimeId && it.structured?.type == "agent_response" }
+                        ?.structured?.payload?.let { it.field("text").ifBlank { it.field("summary") } }.orEmpty()
+                }
                 XLuxuryInput(
                     value = query,
                     onValueChange = onQueryChanged,
@@ -2344,8 +2350,11 @@ private fun XRightStage(
                     voice = voice,
                     onAudioToggle = onAudioToggle,
                     onSend = { onSend(null) },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                 )
+                if (phase != XPhase.REPOSITORIES && (inputUi.canDictate || voice.active || voice.message.isNotBlank() || response.isNotBlank())) {
+                    XVoicePanel(voice, query.text.ifBlank { response }, inputUi.canDictate, onAudioToggle, voice::cancel)
+                }
             }
         }
     }) { measurables, constraints ->
