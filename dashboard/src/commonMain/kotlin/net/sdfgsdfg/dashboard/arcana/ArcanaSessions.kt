@@ -422,6 +422,7 @@ private fun OpsSessionSummaryDto.withEvent(event: OpsSessionEventDto): OpsSessio
 private data class XRuntimeView(
     val sessionState: JsonObject? = null,
     val nextModel: ArcanaModelOption? = null,
+    val ticket: Boolean = false,
     val pendingInput: XInputRequestUi? = null,
     val runtimeState: OpsSessionStateDto? = null,
     val replayGap: OpsSessionEventDto? = null,
@@ -453,6 +454,7 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
     }
     return XRuntimeView(
         sessionState = sessionStateEvent?.structured?.payload,
+        ticket = runtimeEvents.any { it.requestId?.startsWith("ticket-") == true },
         nextModel = ArcanaModelOption.fromWire(runtimeEvents.lastOrNull { it.model != null }?.model),
         pendingInput = runtimeEvents.lastOrNull { it.structured?.type == "input_request" }
             ?.takeIf { (it.sequence ?: 0) > inputBoundary }
@@ -616,7 +618,7 @@ internal fun ArcanaSessionsTab(
         runtimeState in setOf(OpsSessionStateDto.INTERRUPTED, OpsSessionStateDto.FAILED, OpsSessionStateDto.STOPPED)
     val activeSessions = globalSessions.filter { it.runtimeId != null && it.state?.isActiveRuntime == true }
     val connected = socketState.status == OpsSocketStatus.CONNECTED
-    val liveModelTransport = runtimeView.nextModel?.family?.transport?.takeIf { connected && live }
+    val liveModelTransport = runtimeView.nextModel?.family?.transport?.takeIf { connected && live && !runtimeView.ticket }
     val composerNotice = when {
         !connected -> XSyncUiState(
             if (socketState.status == OpsSocketStatus.DISCONNECTED) XSyncStage.ERROR else XSyncStage.INITIALIZING,
@@ -641,7 +643,7 @@ internal fun ArcanaSessionsTab(
             val sandboxed = sessionState?.boolean("sandboxed") == true
             val changesKnown = sessionState?.boolean("changes_known") == true
             val canAccept = !sandboxed || changesKnown
-            val enabled = canResume || live && when {
+            val enabled = canResume || live && !runtimeView.ticket && when {
                 choices.isNotEmpty() -> !recoverySubmitted
                 pendingInput != null -> (pendingInput.allowEmpty && (!awaitingAcceptance || canAccept)) || query.text.isNotBlank()
                 else -> query.text.isNotBlank()
@@ -660,6 +662,7 @@ internal fun ArcanaSessionsTab(
                         "Session interrupted · Esc returns to sessions"
                     sessionState?.field("status") == "concluded" || runtimeState in setOf(OpsSessionStateDto.EXITED, OpsSessionStateDto.FAILED, OpsSessionStateDto.STOPPED) ->
                         "Session concluded · Esc returns to sessions"
+                    runtimeView.ticket -> "Review in progress · Results return to Issues"
                     live -> "Queue feedback"
                     else -> "Session is not attached"
                 },
@@ -680,6 +683,8 @@ internal fun ArcanaSessionsTab(
                 workspaceStatus.message else null,
         )
     }
+    val canDictate = connected && !tracking && !inputSent && pendingStart == null && inputUi.choices.isEmpty() &&
+        (phase == XPhase.WORKSPACE || phase == XPhase.SESSION && !runtimeView.ticket && (live || canResume))
     val replayGap = runtimeView.replayGap
     val sessionStatus = XSyncUiState(
         stage = when {
@@ -788,7 +793,7 @@ internal fun ArcanaSessionsTab(
         }
         val liveRuntime = summary.runtimeId?.takeIf { summary.state?.isActiveRuntime == true }
         if (liveRuntime != null) {
-            val targetWorkspace = summary.workspaceId ?: workspaceId
+            val targetWorkspace = summary.workspaceId ?: sessionLedger.lastOrNull { it.runtimeId == liveRuntime }?.workspaceId
             if (targetWorkspace != workspaceId) {
                 sessions = emptyList()
                 sessionMessage = "Loading ${summary.workspaceName ?: "workspace"} sessions…"
@@ -1001,6 +1006,9 @@ internal fun ArcanaSessionsTab(
                 } else if (event.state?.isActiveRuntime == true && discoveredGlobalRuntimes.add(id)) {
                     globalSessionRefresh++
                 }
+            }
+            if (event.runtimeId != null && event.runtimeId == runtimeId && event.requestId?.startsWith("ticket-") == true) {
+                workspaceId = event.workspaceId
             }
             if (event.workspaceId != null && event.workspaceId != workspaceId) return
             if (event.kind == OpsSessionEventKindDto.SESSIONS && event.requestId == sessionListRequestId && event.agent == selectedAgent.wire) {
@@ -1331,7 +1339,7 @@ internal fun ArcanaSessionsTab(
                     true
                 } else false
                 Key.Spacebar -> when {
-                    phase == XPhase.REPOSITORIES || inputUi.choices.isNotEmpty() || !inputUi.enabled || voice.busy -> false
+                    (!canDictate && !voice.recordingNow) || voice.busy -> false
                     spacePress != null -> true
                     !modified && !voice.recordingNow && !voice.hasRetry -> {
                         spacePress = XSpacePress(query)
@@ -1441,7 +1449,7 @@ internal fun ArcanaSessionsTab(
                     sessionLedger.lastOrNull { it.runtimeId == runtimeId && it.structured?.type == "agent_response" }
                         ?.structured?.payload?.let { it.field("text").ifBlank { it.field("summary") } }.orEmpty()
                 }
-                XVoicePanel(voice, query.text.ifBlank { response }, inputUi.enabled && !inputSent,
+                XVoicePanel(voice, query.text.ifBlank { response }, canDictate,
                     ::toggleVoice, voice::cancel)
             }
             AnimatedVisibility(
@@ -2224,6 +2232,10 @@ private fun XRightStage(
         label = "x-input-position",
     )
     val choosing = phase == XPhase.WORKSPACE
+    val voiceHeight = animateFloatAsState(
+        if (voice.recordingNow || voice.playing != null) 1f else 0f,
+        tween(420, easing = FastOutSlowInEasing), label = "voice clear space",
+    )
     val chooserProgress = animateFloatAsState(
         if (choosing) 1f else 0f,
         tween(600, easing = FastOutSlowInEasing),
@@ -2344,15 +2356,17 @@ private fun XRightStage(
         val inputMaxHeight = if (choosing) (height - heading.height).coerceAtLeast(0) else height
         val input = measurables[2].measure(loose.copy(maxHeight = inputMaxHeight))
         // Keep the composer between the heading and history, or below the live transcript.
-        val bodyTop = if (choosing) (heading.height + input.height).coerceAtMost(height) else 0
-        val bodyBottom = if (phase == XPhase.SESSION) height - input.height else height
+        val available = (inputMaxHeight - input.height).coerceAtLeast(0)
+        val headroom = (minOf(216.dp.toPx(), available * .50f) * voiceHeight.value).roundToInt()
+        val bodyTop = if (choosing) (heading.height + headroom + input.height).coerceAtMost(height) else 0
+        val bodyBottom = if (phase == XPhase.SESSION) height - input.height - headroom else height
         val body = measurables[1].measure(Constraints.fixed(width, (bodyBottom - bodyTop).coerceAtLeast(0)))
         layout(width, height) {
             heading.placeRelative(0, 0)
             body.placeRelative(0, bodyTop)
             val travel = (height - 176.dp.roundToPx()).coerceAtLeast(0)
             val restingTop = height - input.height - travel * (1f - inputBias.value)
-            val inputTop = restingTop + (heading.height - restingTop) * chooserProgress.value
+            val inputTop = restingTop + (heading.height + headroom - restingTop) * chooserProgress.value
             input.placeRelative(0, inputTop.roundToInt())
         }
     }

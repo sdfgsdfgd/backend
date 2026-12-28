@@ -27,6 +27,7 @@ import kotlin.math.sin
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.log10
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import net.sdfgsdfg.data.model.OpsVoiceDto
 import net.sdfgsdfg.data.model.VOICE_BYTES_PER_SECOND
@@ -239,11 +240,9 @@ internal fun XVoicePanel(
     Column(
         Modifier.fillMaxWidth().background(Color(0x9910121E), RoundedCornerShape(17.dp)).padding(horizontal = 10.dp),
     ) {
-
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (voice.recordingNow) {
                 Text("Listening · ${voice.elapsed}s / ${VOICE_CLIP_SECONDS}s", color = Color(0xFFE5EAF4), fontSize = 12.sp)
-
             } else if (voice.message.isNotEmpty()) {
                 Text(voice.message, Modifier.weight(1f), fontSize = 12.sp, color = Color(0xFFE1CFFF), maxLines = 2)
             }
@@ -284,10 +283,15 @@ internal fun VoiceLight(voice: XVoice, modifier: Modifier) {
                 spectrum.feed(samples, playbackOffset, end)
                 playbackOffset = end
             }
-            for (i in bands.indices) bands[i] += (spectrum.bands[i] - bands[i]) * .34f
+            val ease = 1f - exp((last - now) / 75_000_000f)
+            for (i in bands.indices) bands[i] += (spectrum.bands[i] - bands[i]) * ease
             // Resample the analysis at 24 Hz so the spectrum history spans the same time on fast displays.
             val slice = (seconds * 24).toInt()
-            if (slice != (time * 24).toInt()) pixels.copyInto(pixels, 96, 0, pixels.size - 96)
+            val rows = (slice - (time * 24).toInt()).coerceIn(0, 19)
+            if (rows > 0) {
+                pixels.copyInto(pixels, 96 * rows, 0, pixels.size - 96 * rows)
+                for (row in 1 until rows) pixels.copyInto(pixels, 96 * row, 0, 96)
+            }
             for (i in bands.indices) {
                 val level = (bands[i] * 255).roundToInt().coerceIn(0, 255).toByte()
                 pixels.fill(level, i * 4, i * 4 + 4)
@@ -305,7 +309,7 @@ internal fun VoiceLight(voice: XVoice, modifier: Modifier) {
     Canvas(modifier) {
         if (minOf(size.width, size.height) < 4f) return@Canvas
         val depth = minOf(size.height, 62.dp.toPx())
-        val reach = depth * 3f
+        val reach = depth * 2.5f
         val image = Image.makeRaster(ImageInfo.makeN32Premul(24, 20), pixels, 96)
         val spectrum = image.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.LINEAR)
         builder.child("spectrum", spectrum)
@@ -315,7 +319,7 @@ internal fun VoiceLight(voice: XVoice, modifier: Modifier) {
         builder.uniform("strength", bands.max())
         val shader = builder.makeShader()
         paint.shader = shader.asComposeShader()
-        drawContext.canvas.drawRect(Rect(-reach, -reach, size.width + reach, size.height + reach), paint)
+        drawContext.canvas.drawRect(Rect(-reach, -depth * 5.5f, size.width + reach, size.height + depth * 2.25f), paint)
         paint.shader = null
         shader.close()
         spectrum.close()
@@ -349,51 +353,59 @@ private const val VOICE_SMOKE = """
         float2 h = halfSize/height;
         float2 delta = abs(p)-h+.32;
         float distance = length(max(delta,0.0)) + min(max(delta.x,delta.y),0.0)-.32;
-        if (distance < -.06 || distance > 2.98) return half4(0);
-        float d = max(distance, 0.0);
+        float upper = smoothstep(.0,.65,-p.y);
+        float reach = mix(2.18,5.45,upper);
+        if (distance < -.06 || distance > reach) return half4(0);
+        // Perspective stretches the air above the glass while its reflection hugs the lower edge.
+        float d = max(distance, 0.0) / mix(.79, 1.97, upper);
         float x = p.x/(h.x+1.4);
-        float coverage = (1.0-smoothstep(.68,1.12,abs(x))) * (1.0-smoothstep(1.12,2.95,d));
-        float upper = p.y < 0.0 ? 1.0 : .0;
+        float coverage = (1.0-smoothstep(.66,1.10,abs(x))) * (1.0-smoothstep(1.34,2.63,d));
         float drift = time*.28;
-        float2 uv = float2(p.x*.63 + 4.0, p.y*.89 - drift * clamp(p.y*1.9,-1.0,1.0));
+        float2 uv = float2(p.x*.66 + 4.0, p.y*.63 + drift * clamp(p.y*-1.9,-1.0,1.0));
+        uv.x += .14*sin(uv.y*2.7 + drift + uv.x*.81);
         float2 warp = float2(mist(uv+drift*.5),mist(uv*.78 + float2(-drift,8.13)))-.5;
-        uv += warp*1.47;
+        uv += warp * (1.12 + .52*upper);
+        uv.y += .18*sin(uv.x*3.5 + drift*1.4);
         float fog = .57*mist(uv) + .28*mist(uv*2.24+drift) + .15*mist(uv*5.2-drift);
-        float f = clamp(.49 + x*.51 + warp.x*.08, 0.0,1.0);
+        float f = clamp(.49 + x*.53 + warp.x*.068, 0.0,1.0);
         float loud = spectrum.eval(float2(.5+23.0*f,.5)).a;
         float air = clamp(.32*strength + .68*loud,0.0,1.0);
-        float width = .26 + air * (1.1 + .8*upper);
-        float shadow = exp(-d*(1.7-.52*air))*(.27+.35*fog);
+        float width = .24 + air * (1.12 + 1.55*upper);
+        float shadow = exp(-d*(1.68-.82*air))*(.30+.37*fog);
         float wisp = 1.0 - smoothstep(.0,.22,abs(fog + .18*warp.x - .50));
         float smoke = (.7*smoothstep(.20,.75,fog) + .5*wisp) * exp(-d/width);
         float3 col = float3(.017,.009,.028);
-        col += float3(.14,.028,.235) * smoke * (.22 + 1.18*air);
-        float opacity = shadow + .42*smoke;
+        col += float3(.206,.067,.342) * smoke * (.15 + 1.50*air);
+        float opacity = shadow + .54*smoke;
         // Time slices form overlapping ridges, each displaced by its own measured spectrum.
         float ridges = 0.0;
         float glint = 0.0;
         for (int i=0; i<7; ++i) {
             float z = float(i)/6.0;
-            float fx = clamp(f + .04*warp.y + z*x*.14, .0,1.0);
-            float value = spectrum.eval(float2(.5+23.0*fx, .5+18.0*z)).a;
-            float crest = (.065 + .78*value + .21*strength) * (.48+.9*z) * (.30 + 1.22*fog);
-            float diff = d - crest * (.65 + .35*upper);
+            float fx = clamp(f + .028*warp.y + z*x*.13, .0,1.0);
+            float value = spectrum.eval(float2(.5+23.0*fx, .5+max(0.0,18.0*z-fract(time*24.0)))).a;
+            float crest = (.09 + 1.37*value + .26*strength) * (.49+1.02*z) * (.64 + .66*fog);
+            crest *= .93 + .14*sin(uv.x*3.0 + z*3.2 + drift);
+            float diff = d - crest * (.46 + .54*upper);
             float contour = exp(-abs(diff)*(27.0 - 14.0*z)) * value;
+            float veil = exp(-abs(diff)*4.7)*value;
             // A dark face below each ridge and a fine, translucent highlight above it.
-            col *= 1.0 - .28*contour*smoothstep(.0,.04,-diff);
-            ridges += contour * (.9 - .48*z);
+            col *= 1.0 - .32*veil*smoothstep(.0,.12,-diff);
+            col += float3(.049,.018,.086)*veil*(.4+fog);
+            ridges += contour * (1.0 - .40*z);
             glint += exp(-abs(diff)*46.0) * value * value * (1.0-z);
         }
-        float rays = mist(float2((x+warp.x*.026)/(1.0+.32*d)*93.0,drift))-.35;
+        float azimuth = (x+warp.x*.023)/(1.0+.32*d);
+        float rays = mist(float2(azimuth*86.0,drift)) * mist(float2(azimuth*21.0,drift+5.0));
         float lift = smoothstep(.28,.91,strength) * smoothstep(.14,.86,loud);
-        float gold = upper * lift * (.15*max(0.0,rays)*exp(-.94*d) + .12*glint + .063*smoke);
-        gold += .038 * upper * glint * strength;
-        opacity += .11*ridges + gold;
-        col = mix(col, float3(.36,.17,.49), min(.58,ridges*.42));
+        float gold = upper * lift * (.41*rays*exp(-.68*d) + .17*glint + .073*smoke);
+        gold += .06 * upper * glint * strength;
+        opacity += .21*ridges + gold;
+        col = mix(col, float3(.41,.207,.615), min(.68,ridges*.62));
         // A thin amber caustic on peaks. Fade the violet underneath to avoid a pink cast.
-        float warmth = smoothstep(.012,.155,gold);
+        float warmth = smoothstep(.014,.17,gold);
         col *= 1.0 - float3(.24,.12,.85)*warmth;
-        col += float3(1.0,.78,.28) * gold / max(.08,opacity);
+        col += float3(1.0,.80,.37) * gold / max(.08,opacity);
         float alpha = clamp(opacity * coverage, .0, .72);
         return half4(half3(col*alpha), half(alpha));
     }

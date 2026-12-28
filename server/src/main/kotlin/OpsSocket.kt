@@ -251,6 +251,7 @@ internal class OpsSocketHub(
             try {
                 check(ownsFleet())
                 service.start(principal, command, { event ->
+                    broadcastViewer(viewer, event.message())
                     val fields = event.structured?.payload
                     if (event.structured?.type == "agent_response" && fields != null) {
                         val text = fields["text"]?.jsonPrimitive?.contentOrNull
@@ -443,7 +444,7 @@ internal class OpsSocketHub(
     }
 
     private suspend fun broadcastViewer(viewerId: String, message: OpsSocketMessageDto) {
-        clients.filter { it.principal.viewer.userId == viewerId }.forEach { client ->
+        clients.filter { it.principal.viewer.userId == viewerId && it.principal.viewer.canRunSessions() }.forEach { client ->
             runCatching { client.send(message) }.onFailure { disconnect(client) }
         }
     }

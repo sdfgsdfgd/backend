@@ -187,6 +187,7 @@ internal class OpsSessionService(
 
         private val acceptedInputs = LinkedHashMap<String, String>()
         suspend fun input(text: String, inputId: String) = commandLock.withLock {
+            require(!requestId.startsWith("ticket-")) { "Ticket runs use the saved issue as input" }
             val prior = acceptedInputs[inputId]
             if (prior != null) {
                 require(prior == stableWorkspaceHash(text)) { "Input id reused with different text" }
@@ -700,11 +701,11 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
                     environment()["PYTHONUNBUFFERED"] = "1"
                     environment()["ARCANA_EVENT_TOKEN"] = eventToken
                     request.runtimeId?.let { environment()["ARCANA_RUNTIME_ID"] = it }
-                request.generalHome?.let { environment()["ARCANA_GENERAL_HOME"] = it.absolutePath }
-                request.ticket?.let {
-                    environment()["ARCANA_TICKET_ID"] = it.key
-                    environment()["ARCANA_TICKET_ROOT"] = it.repo.root.absolutePath
-                }
+                    request.generalHome?.let { environment()["ARCANA_GENERAL_HOME"] = it.absolutePath }
+                    request.ticket?.let {
+                        environment()["ARCANA_TICKET_ID"] = it.key
+                        environment()["ARCANA_TICKET_ROOT"] = it.repo.root.absolutePath
+                    }
                     modelFile?.let { environment()[modelFileEnv] = it.toString() }
                 }
                 .start()
