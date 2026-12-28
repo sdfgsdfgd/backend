@@ -123,6 +123,7 @@ internal fun XLuxuryInput(
     enabled: Boolean = true,
     working: Boolean = false,
     mode: XComposerMode = XComposerMode.IDLE,
+    voice: XVoice? = null,
     onAudioToggle: () -> Unit = {},
     onSend: () -> Unit,
 ) {
@@ -237,7 +238,7 @@ internal fun XLuxuryInput(
             .size(bubbleSize)
         val actionEnabled = enabled || mode == XComposerMode.AUDIO
         val liquidActionColor = when {
-            mode == XComposerMode.AUDIO -> Color(0xFF3A1452)
+            mode == XComposerMode.AUDIO -> Color(0xFF24132E)
             actionLabel != null -> actionColor
             else -> Color.Black
         }
@@ -260,6 +261,9 @@ internal fun XLuxuryInput(
                 .align(Alignment.Center)
                 .size(shellSize),
         ) {
+            if (voice != null && (voice.recordingNow || voice.playing != null)) {
+                androidx.compose.runtime.key(voice.playing) { VoiceLight(voice, islandGeometry) }
+            }
             workingBreath?.let { breath ->
                 Box(
                     islandGeometry
@@ -324,7 +328,7 @@ internal fun XLuxuryInput(
                 ) { (contentMode, label) ->
                     when {
                         contentMode == XComposerMode.AUDIO -> Text(
-                            "AUDIO",
+                            "Finish",
                             color = Color(0xFFD3A5E8),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,

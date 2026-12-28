@@ -9,16 +9,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.asComposeShader
+import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.Image
+import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.RuntimeEffect
+import org.jetbrains.skia.RuntimeShaderBuilder
+import org.jetbrains.skia.SamplingMode
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.io.encoding.Base64
 import kotlin.math.PI
-import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.cos
 import kotlin.math.pow
@@ -119,16 +123,15 @@ internal class SpeechSpectrum {
             for (i in edges[band] until maxOf(edges[band] + 1, edges[band + 1])) {
                 power += real[i] * real[i] + imaginary[i] * imaginary[i]
             }
-            val measured = ((10f * log10(power + 1e-9f) + 26f) / 54f).coerceIn(0f, 1f)
-            bands[band] += (measured - bands[band]) * if (measured > bands[band]) .65f else .19f
+            val measured = ((10f * log10(power + 1e-9f) + 29f) / 59f).coerceIn(0f, 1f)
+            bands[band] += (measured - bands[band]) * if (measured > bands[band]) .79f else .22f
             peak = maxOf(peak, bands[band])
         }
         level = peak
     }
 }
 
-internal class XVoice {
-    private val device = voiceDevice()
+internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
     private val recording = ByteArray(VOICE_CLIP_SECONDS * VOICE_BYTES_PER_SECOND)
     private var size by mutableIntStateOf(0)
     private var generation = 0
@@ -244,9 +247,6 @@ internal fun XVoicePanel(
             } else if (voice.message.isNotEmpty()) {
                 Text(voice.message, Modifier.weight(1f), fontSize = 12.sp, color = Color(0xFFE1CFFF), maxLines = 2)
             }
-            if (voice.recordingNow || voice.playing != null) {
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { key(voice.playing) { VoiceLight(voice) } }
-            }
             if (!voice.busy) {
                 TextButton(onClick = onToggle, enabled = enabled || voice.recordingNow || voice.hasRetry) {
                     Text(when {
@@ -267,16 +267,17 @@ internal fun XVoicePanel(
 }
 
 @Composable
-private fun VoiceLight(voice: XVoice) {
+internal fun VoiceLight(voice: XVoice, modifier: Modifier) {
     var time by remember { mutableFloatStateOf(0f) }
     val bands = remember { FloatArray(24) }
+    val pixels = remember { ByteArray(24 * 20 * 4) }
     LaunchedEffect(voice) {
         val start = withFrameNanos { it }
         var last = start
         var playbackOffset = 0
         val spectrum = voice.spectrum
         while (true) withFrameNanos { now ->
-            if (now - last < 22_000_000L) return@withFrameNanos
+            if (now - last < 15_000_000L) return@withFrameNanos
             val seconds = (now - start) / 1e9f
             voice.playing?.let { samples ->
                 val end = minOf(samples.size, (seconds * VOICE_BYTES_PER_SECOND).toInt() and -2)
@@ -284,60 +285,116 @@ private fun VoiceLight(voice: XVoice) {
                 playbackOffset = end
             }
             for (i in bands.indices) bands[i] += (spectrum.bands[i] - bands[i]) * .34f
+            // Resample the analysis at 24 Hz so the spectrum history spans the same time on fast displays.
+            val slice = (seconds * 24).toInt()
+            if (slice != (time * 24).toInt()) pixels.copyInto(pixels, 96, 0, pixels.size - 96)
+            for (i in bands.indices) {
+                val level = (bands[i] * 255).roundToInt().coerceIn(0, 255).toByte()
+                pixels.fill(level, i * 4, i * 4 + 4)
+            }
             last = now
             time = seconds
         }
     }
-    Canvas(Modifier.widthIn(max = 500.dp).fillMaxWidth().height(60.dp).padding(horizontal = 12.dp)) {
-        val t = time
-        val w = size.width
-        val h = size.height
-        if (w < 4f) return@Canvas
-        val horizon = h * .61f
-        val energy = voice.spectrum.level
-        val dusk = Color(0xFFB9C8E5)
-        val sun = Color(0xFFFFDBA6)
-        val rim = Brush.horizontalGradient(listOf(Color.Transparent, dusk.copy(.45f),
-            Color(0xFFF5ECDA), Color(0xFFC7BFD9).copy(.55f), Color.Transparent))
-        // A low pool of reflected light behind the near edge.
-        val origin = Offset(w * .5f, horizon)
-        drawCircle(Brush.radialGradient(listOf(sun.copy(.13f * energy), Color.Transparent), origin, h * .68f),
-            h * .68f, origin)
-        for (i in bands.indices) {
-            val level = bands[i]
-            if (level < .015f) continue
-            val spread = (i - 11.5f) / 12f
-            val x = w * (.5f + spread * .42f)
-            val reach = h * (.12f + .45f * level)
-            val tip = x + spread * w * .065f + sin(t * .8f + i) * h * .07f
-            val ray = Path().apply {
-                moveTo(x - w * .009f, horizon)
-                lineTo(tip - w * .028f, horizon - reach)
-                lineTo(tip + w * .031f, horizon - reach)
-                lineTo(x + w * .005f, horizon)
-                close()
-            }
-            drawPath(ray, Brush.verticalGradient(listOf(Color.Transparent, sun.copy(.035f),
-                dusk.copy(.12f)), horizon - reach, horizon), alpha = level * level)
-        }
-        for (layer in -7..7) {
-            val z = layer / 7f
-            val path = Path()
-            for (i in 0..160) {
-                val x = i / 160f
-                val band = x * bands.lastIndex
-                val k = band.toInt()
-                val amplitude = bands[k] + (bands[minOf(k + 1, bands.lastIndex)] - bands[k]) * (band - k)
-                val envelope = sin(PI * x).toFloat()
-                val height = (.018f + .26f * amplitude) * h * envelope
-                val curl = sin(10f * x - t * 1.9f + z + sin(16f * x + .74f * t) * .78f) * .62f +
-                    sin(21f * x + 2.2f * z + t * 1.2f) * .23f
-                val y = horizon + height * (curl + z * .57f - .36f)
-                if (i == 0) path.moveTo(0f, y) else path.lineTo(x * w, y)
-            }
-            drawPath(path, Color.Black, alpha = .045f, style = Stroke(12.dp.toPx()))
-            drawPath(path, rim, alpha = .028f + .024f * energy, style = Stroke(7.dp.toPx()))
-            drawPath(path, rim, alpha = .085f + .52f * exp(-z * z * 16f), style = Stroke(.85.dp.toPx()))
-        }
+    val effect = remember { RuntimeEffect.makeForShader(VOICE_SMOKE) }
+    val builder = remember(effect) { RuntimeShaderBuilder(effect) }
+    val paint = remember { Paint() }
+    DisposableEffect(effect) {
+        onDispose { builder.close(); effect.close() }
+    }
+    Canvas(modifier) {
+        if (minOf(size.width, size.height) < 4f) return@Canvas
+        val depth = minOf(size.height, 62.dp.toPx())
+        val reach = depth * 3f
+        val image = Image.makeRaster(ImageInfo.makeN32Premul(24, 20), pixels, 96)
+        val spectrum = image.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.LINEAR)
+        builder.child("spectrum", spectrum)
+        builder.uniform("halfSize", center.x, center.y)
+        builder.uniform("height", depth)
+        builder.uniform("time", time)
+        builder.uniform("strength", bands.max())
+        val shader = builder.makeShader()
+        paint.shader = shader.asComposeShader()
+        drawContext.canvas.drawRect(Rect(-reach, -reach, size.width + reach, size.height + reach), paint)
+        paint.shader = null
+        shader.close()
+        spectrum.close()
+        image.close()
     }
 }
+
+private const val VOICE_SMOKE = """
+    uniform shader spectrum;
+    uniform float2 halfSize;
+    uniform float height;
+    uniform float time;
+    uniform float strength;
+
+    float hash21(float2 p) {
+        float3 a = fract(p.xyx * float3(.1031,.1030,.0973));
+        a += dot(a, a.yzx + 33.33);
+        return fract((a.x + a.y) * a.z);
+    }
+
+    float mist(float2 p) {
+        float2 grid = floor(p);
+        float2 u = fract(p);
+        u = u*u*(3.0-2.0*u);
+        return mix(mix(hash21(grid), hash21(grid+float2(1,0)), u.x),
+                   mix(hash21(grid+float2(0,1)),hash21(grid+1.0), u.x), u.y);
+    }
+
+    half4 main(float2 pixel) {
+        float2 p = (pixel-halfSize)/height;
+        float2 h = halfSize/height;
+        float2 delta = abs(p)-h+.32;
+        float distance = length(max(delta,0.0)) + min(max(delta.x,delta.y),0.0)-.32;
+        if (distance < -.06 || distance > 2.98) return half4(0);
+        float d = max(distance, 0.0);
+        float x = p.x/(h.x+1.4);
+        float coverage = (1.0-smoothstep(.68,1.12,abs(x))) * (1.0-smoothstep(1.12,2.95,d));
+        float upper = p.y < 0.0 ? 1.0 : .0;
+        float drift = time*.28;
+        float2 uv = float2(p.x*.63 + 4.0, p.y*.89 - drift * clamp(p.y*1.9,-1.0,1.0));
+        float2 warp = float2(mist(uv+drift*.5),mist(uv*.78 + float2(-drift,8.13)))-.5;
+        uv += warp*1.47;
+        float fog = .57*mist(uv) + .28*mist(uv*2.24+drift) + .15*mist(uv*5.2-drift);
+        float f = clamp(.49 + x*.51 + warp.x*.08, 0.0,1.0);
+        float loud = spectrum.eval(float2(.5+23.0*f,.5)).a;
+        float air = clamp(.32*strength + .68*loud,0.0,1.0);
+        float width = .26 + air * (1.1 + .8*upper);
+        float shadow = exp(-d*(1.7-.52*air))*(.27+.35*fog);
+        float wisp = 1.0 - smoothstep(.0,.22,abs(fog + .18*warp.x - .50));
+        float smoke = (.7*smoothstep(.20,.75,fog) + .5*wisp) * exp(-d/width);
+        float3 col = float3(.017,.009,.028);
+        col += float3(.14,.028,.235) * smoke * (.22 + 1.18*air);
+        float opacity = shadow + .42*smoke;
+        // Time slices form overlapping ridges, each displaced by its own measured spectrum.
+        float ridges = 0.0;
+        float glint = 0.0;
+        for (int i=0; i<7; ++i) {
+            float z = float(i)/6.0;
+            float fx = clamp(f + .04*warp.y + z*x*.14, .0,1.0);
+            float value = spectrum.eval(float2(.5+23.0*fx, .5+18.0*z)).a;
+            float crest = (.065 + .78*value + .21*strength) * (.48+.9*z) * (.30 + 1.22*fog);
+            float diff = d - crest * (.65 + .35*upper);
+            float contour = exp(-abs(diff)*(27.0 - 14.0*z)) * value;
+            // A dark face below each ridge and a fine, translucent highlight above it.
+            col *= 1.0 - .28*contour*smoothstep(.0,.04,-diff);
+            ridges += contour * (.9 - .48*z);
+            glint += exp(-abs(diff)*46.0) * value * value * (1.0-z);
+        }
+        float rays = mist(float2((x+warp.x*.026)/(1.0+.32*d)*93.0,drift))-.35;
+        float lift = smoothstep(.28,.91,strength) * smoothstep(.14,.86,loud);
+        float gold = upper * lift * (.15*max(0.0,rays)*exp(-.94*d) + .12*glint + .063*smoke);
+        gold += .038 * upper * glint * strength;
+        opacity += .11*ridges + gold;
+        col = mix(col, float3(.36,.17,.49), min(.58,ridges*.42));
+        // A thin amber caustic on peaks. Fade the violet underneath to avoid a pink cast.
+        float warmth = smoothstep(.012,.155,gold);
+        col *= 1.0 - float3(.24,.12,.85)*warmth;
+        col += float3(1.0,.78,.28) * gold / max(.08,opacity);
+        float alpha = clamp(opacity * coverage, .0, .72);
+        return half4(half3(col*alpha), half(alpha));
+    }
+"""
