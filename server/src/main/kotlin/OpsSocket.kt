@@ -251,7 +251,6 @@ internal class OpsSocketHub(
             try {
                 check(ownsFleet())
                 service.start(principal, command, { event ->
-                    broadcastViewer(viewer, event.message())
                     val fields = event.structured?.payload
                     if (event.structured?.type == "agent_response" && fields != null) {
                         val text = fields["text"]?.jsonPrimitive?.contentOrNull
