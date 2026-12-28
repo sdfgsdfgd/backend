@@ -84,7 +84,8 @@ private val deploymentProfiles: Map<String, DeploymentProfile> = mapOf(
                 git merge --ff-only FETCH_HEAD
                 [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ]
             fi""".trimIndent(),
-            "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart server_py.service",
+            "XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus " +
+                "systemctl --user restart server_py.service",
             SERVER_PY_READY_CMD
         ),
     ),
