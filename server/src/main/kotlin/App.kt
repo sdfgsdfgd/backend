@@ -133,7 +133,7 @@ private fun Application.routes(runtime: BackendRuntime) = routing {
     }
 
     // [ Ops API ] --> public on ops.sdfgsdfg.net; local preview only when deploy stamps BACKEND_ENV=local.
-    opsRoutes(enablePeerSnapshots = true, opsSocketHub = runtime.opsSocket, opsHttp = runtime.opsHttp)
+    opsRoutes(voiceBridge = runtime.serverPy, enablePeerSnapshots = true, opsSocketHub = runtime.opsSocket, opsHttp = runtime.opsHttp)
 
     get("/_q/probe") {
         val token = syntheticProbeToken

@@ -65,10 +65,10 @@ import org.jetbrains.compose.resources.Font
 import org.jetbrains.compose.resources.painterResource
 
 @Composable
-internal fun IssueEditorDialog(state: IssueEditorState, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+internal fun IssueEditorDialog(state: IssueEditorState, saving: Boolean = false, error: String? = null, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var draft by remember(state) { mutableStateOf(state.body) }
     val focusRequester = remember { FocusRequester() }
-    fun save() = onSave(draft)
+    fun save() { if (!saving && draft.isNotBlank()) onSave(draft) }
     fun handleKey(event: KeyEvent): Boolean {
         if (event.type != KeyEventType.KeyDown) return false
         return when {
@@ -86,7 +86,7 @@ internal fun IssueEditorDialog(state: IssueEditorState, onDismiss: () -> Unit, o
         val scriptFont = tabFont
         val fieldShape = RoundedCornerShape(7.dp)
         val darkPurple = Color(0xFF6A35D8)
-        val titlePurple = Color(0xFF28105F)
+        val titlePurple = Color(0xFFF0D4FF)
         val glowBleed = 132.dp
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             val panelWidth = (maxWidth * 0.60f).coerceIn(640.dp, 1120.dp)
@@ -231,8 +231,10 @@ internal fun IssueEditorDialog(state: IssueEditorState, onDismiss: () -> Unit, o
                                 ),
                             )
                         }
+                        if (error != null) Text(error, Modifier.padding(horizontal = 30.dp), color = Color(0xFFFFBDAE))
                         OutlinedTextField(
                             value = draft,
+                            readOnly = saving,
                             onValueChange = { draft = it },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -255,8 +257,8 @@ internal fun IssueEditorDialog(state: IssueEditorState, onDismiss: () -> Unit, o
                                 ),
                             ),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color(0xFF090502),
-                                unfocusedTextColor = Color(0xFF090502).copy(alpha = 0.98f),
+                                focusedTextColor = Color(0xFFFFEBD3),
+                                unfocusedTextColor = Color(0xFFFFEBD3).copy(alpha = 0.98f),
                                 cursorColor = amber.copy(alpha = 0.80f),
                                 focusedContainerColor = Color(0xFF110B0D).copy(alpha = 0.06f),
                                 unfocusedContainerColor = Color(0xFF110B0D).copy(alpha = 0.04f),
@@ -271,11 +273,11 @@ internal fun IssueEditorDialog(state: IssueEditorState, onDismiss: () -> Unit, o
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TextButton(onClick = onDismiss, colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFD0BFA6).copy(alpha = 0.74f))) {
+                            TextButton(onClick = onDismiss, enabled = !saving, colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFD0BFA6).copy(alpha = 0.74f))) {
                                 Text("cancel", fontSize = 20.sp, fontFamily = scriptFont, fontWeight = FontWeight.Normal)
                             }
-                            TextButton(onClick = ::save, colors = ButtonDefaults.textButtonColors(contentColor = amber.copy(alpha = 0.92f))) {
-                                Text("save", fontSize = 20.sp, fontFamily = scriptFont, fontWeight = FontWeight.Normal)
+                            TextButton(onClick = ::save, enabled = !saving && draft.isNotBlank(), colors = ButtonDefaults.textButtonColors(contentColor = amber.copy(alpha = 0.92f))) {
+                                Text(if (saving) "saving…" else "save", fontSize = 20.sp, fontFamily = scriptFont, fontWeight = FontWeight.Normal)
                             }
                         }
                     }
@@ -290,4 +292,5 @@ internal data class IssueEditorState(
     val status: String,
     val id: String? = null,
     val body: String = "",
+    val expectedMs: Long? = null,
 )

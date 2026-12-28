@@ -29,6 +29,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import net.sdfgsdfg.data.model.GENERAL_REPOSITORY_ID
 import net.sdfgsdfg.data.model.OpsAgentDto
 import net.sdfgsdfg.data.model.OpsArcanaModeDto
 import net.sdfgsdfg.data.model.ArcanaModelOption
@@ -184,10 +185,21 @@ internal class OpsSessionService(
             scheduleReplayExpiry()
         }
 
-        suspend fun input(text: String) = commandLock.withLock {
-            val target = target()
-            stream(OpsSessionChannelDto.STDIN, text)
-            target.input(text)
+        private val acceptedInputs = LinkedHashMap<String, String>()
+        suspend fun input(text: String, inputId: String) = commandLock.withLock {
+            val prior = acceptedInputs[inputId]
+            if (prior != null) {
+                require(prior == stableWorkspaceHash(text)) { "Input id reused with different text" }
+            } else {
+                target().input(text)
+                acceptedInputs[inputId] = stableWorkspaceHash(text)
+                if (acceptedInputs.size > 256) acceptedInputs.remove(acceptedInputs.keys.first())
+                stream(OpsSessionChannelDto.STDIN, text)
+            }
+            record(OpsSessionEventKindDto.STRUCTURED, OpsSessionChannelDto.SYSTEM, null,
+                structured = OpsStructuredEventDto(type = "input_accepted", phase = "session", payload = buildJsonObject {}),
+                eventRequestId = inputId,
+            )
         }
 
         suspend fun selectModel(model: String?, commandRequestId: String) = commandLock.withLock {
@@ -313,7 +325,7 @@ internal class OpsSessionService(
                 exitCode = exitCode,
                 cause = cause,
                 checkpointRound = checkpointRound,
-                resumable = sessionId != null && request.arcanaMode != OpsArcanaModeDto.GENERAL,
+                resumable = sessionId != null && !requestId.startsWith("ticket-"),
                 model = nextModel,
             )
             if (kind in setOf(OpsSessionEventKindDto.LIFECYCLE, OpsSessionEventKindDto.ERROR) ||
@@ -347,7 +359,7 @@ internal class OpsSessionService(
                 OpsSessionActionDto.INPUT -> {
                     val text = command.text ?: error("Session input is missing")
                     require(text.length <= sessionInputLimit) { "Session input exceeds $sessionInputLimit characters" }
-                    runtime(principal, command).input(text)
+                    runtime(principal, command).input(text, command.requestId)
                 }
                 OpsSessionActionDto.SELECT_MODEL -> runtime(principal, command)
                     .selectModel(command.model, command.requestId)
@@ -463,11 +475,12 @@ internal class OpsSessionService(
         ),
     )
 
-    private suspend fun start(
+    internal suspend fun start(
         principal: OpsSocketPrincipal,
         command: OpsSessionCommandDto,
         emit: suspend (OpsSessionEventDto) -> Unit,
         resume: Boolean,
+        ticket: TicketRun? = null,
     ) {
         check(!closed.get()) { "Session service is closed" }
         runtimes.values.firstOrNull { it.viewerId == principal.viewer.userId && it.requestId == command.requestId }?.let { existing ->
@@ -475,8 +488,13 @@ internal class OpsSessionService(
             existing.replay(0, emit)
             return
         }
-        val (selected, agent) = workspace(principal, command)
-        val workspace = File(selected.getPath()).canonicalFile
+        val (selected, agent) = ticket?.let {
+            WorkspaceTracker.WorkspaceInfo("issues", it.repo.name, command.workspaceId!!, it.repo.repositoryId,
+                it.directory.absolutePath) to OpsAgentDto.ARCANA
+        } ?: workspace(principal, command)
+        val general = agent == OpsAgentDto.ARCANA && (selected.repositoryId == GENERAL_REPOSITORY_ID ||
+            command.arcanaMode == OpsArcanaModeDto.GENERAL)
+        val workspace = if (general) generalWorkspace(principal.viewer.userId).apply { mkdirs() } else File(selected.getPath()).canonicalFile
         val initialInput = command.text.orEmpty()
         if (!resume) require(initialInput.isNotBlank()) { "Describe the first turn before creating a session" }
         val nativeSessionId = command.sessionId?.takeIf(String::isNotBlank)
@@ -486,7 +504,7 @@ internal class OpsSessionService(
                 ?: error("Session is not available in this workspace")
         } else null
         val runtime = Runtime(
-            id = UUID.randomUUID().toString(),
+            id = ticket?.id ?: UUID.randomUUID().toString(),
             viewerId = principal.viewer.userId,
             workspaceId = command.workspaceId!!,
             workspace = workspace,
@@ -508,8 +526,10 @@ internal class OpsSessionService(
                     OpsAgentLaunch(
                         workspace, nativeSessionId, initialInput, command.model, command.noPace,
                         command.paceMinSeconds, command.paceMaxSeconds,
-                        command.auto == true, command.indexSync == true, command.arcanaMode ?: OpsArcanaModeDto.WORKSPACE,
-                        command.sandbox != false, runtime.id,
+                        command.auto == true, command.indexSync == true,
+                        if (general) OpsArcanaModeDto.GENERAL else command.arcanaMode ?: OpsArcanaModeDto.WORKSPACE,
+                        command.sandbox != false, runtime.id, ticket,
+                        if (general) generalWorkspace(principal.viewer.userId) else null,
                     ),
                     runtime::stream,
                     runtime::structured,
@@ -531,6 +551,13 @@ internal class OpsSessionService(
     }
 
     private fun workspace(principal: OpsSocketPrincipal, command: OpsSessionCommandDto): Pair<WorkspaceTracker.WorkspaceInfo, OpsAgentDto> {
+        val viewer = principal.viewer.userId
+        if (command.workspaceId == stableWorkspaceId(viewer, GENERAL_REPOSITORY_ID)) {
+            require(command.agent == OpsAgentDto.ARCANA) { "General requires Arcana" }
+            val root = generalWorkspace(viewer).apply { mkdirs() }
+            return WorkspaceTracker.WorkspaceInfo("local", "General", command.workspaceId!!,
+                GENERAL_REPOSITORY_ID, root.canonicalPath) to OpsAgentDto.ARCANA
+        }
         val selected = WorkspaceTracker.getCurrentWorkspace(principal.viewer.userId)
             ?: error("Select and synchronize a repository first")
         require(command.workspaceId == selected.workspaceId) { "Workspace selection is stale" }
@@ -575,6 +602,8 @@ internal data class OpsAgentLaunch(
     val mode: OpsArcanaModeDto,
     val sandbox: Boolean = true,
     val runtimeId: String? = null,
+    val ticket: TicketRun? = null,
+    val generalHome: File? = null,
 )
 
 internal interface OpsAgentProcess {
@@ -643,7 +672,7 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
         val args = buildList {
             add(entry.absolutePath)
             addAll(listOf("--path", request.workspace.path, if (request.auto) "--auto" else "--manual", "--stdio"))
-            if (request.sandbox && request.mode != OpsArcanaModeDto.GENERAL) add("--sandbox")
+            if (request.sandbox && request.mode != OpsArcanaModeDto.GENERAL && request.ticket == null) add("--sandbox")
             if (!request.indexSync) add("--no-index-sync")
             when (request.mode) {
                 OpsArcanaModeDto.WORKSPACE -> Unit
@@ -663,7 +692,7 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
             request.initialInput.takeIf(String::isNotBlank)?.let { addAll(listOf("--query", it)) }
         }
         val eventToken = UUID.randomUUID().toString().replace("-", "")
-        val modelFile = model?.let { Files.createTempDirectory("arcana-model-").resolve("model") }
+        val modelFile = model?.takeIf { request.ticket == null }?.let { Files.createTempDirectory("arcana-model-").resolve("model") }
         val process = try {
             ProcessBuilder(args)
                 .directory(home)
@@ -671,6 +700,11 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
                     environment()["PYTHONUNBUFFERED"] = "1"
                     environment()["ARCANA_EVENT_TOKEN"] = eventToken
                     request.runtimeId?.let { environment()["ARCANA_RUNTIME_ID"] = it }
+                request.generalHome?.let { environment()["ARCANA_GENERAL_HOME"] = it.absolutePath }
+                request.ticket?.let {
+                    environment()["ARCANA_TICKET_ID"] = it.key
+                    environment()["ARCANA_TICKET_ROOT"] = it.repo.root.absolutePath
+                }
                     modelFile?.let { environment()[modelFileEnv] = it.toString() }
                 }
                 .start()

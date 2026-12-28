@@ -1,5 +1,7 @@
 package net.sdfgsdfg.dashboard
 
+import net.sdfgsdfg.data.model.VOICE_PATH
+import net.sdfgsdfg.data.model.OpsVoiceDto
 import kotlinx.browser.localStorage
 import kotlinx.browser.window
 import kotlinx.serialization.decodeFromString
@@ -87,6 +89,28 @@ private inline fun <reified T> loadOpsJson(
             null
         }
         send()
+    }
+}
+
+@OptIn(ExperimentalWasmJsInterop::class)
+internal actual fun requestVoice(
+    request: OpsVoiceDto, complete: (OpsVoiceDto) -> Unit, failed: (String) -> Unit,
+) {
+    XMLHttpRequest().apply {
+        open("POST", opsUrl(VOICE_PATH))
+        timeout = 250_000
+        withCredentials = true
+        setRequestHeader("Content-Type", "application/json")
+        onload = {
+            runCatching {
+                check(status.toInt() in 200..299)
+                dashboardJson.decodeFromString<OpsVoiceDto>(responseText)
+            }.fold(complete) { failed("Voice request failed. Retry the clip.") }
+            null
+        }
+        ontimeout = { failed("Voice timed out. Retry the clip."); null }
+        onerror = { failed("Voice connection failed. Retry the clip."); null }
+        send(dashboardJson.encodeToString(request))
     }
 }
 

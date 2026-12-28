@@ -15,6 +15,8 @@ import net.sdfgsdfg.data.model.OpsIssuePatchDto
 import net.sdfgsdfg.data.model.OpsSummaryDto
 import net.sdfgsdfg.data.model.OpsSocketMessageDto
 import net.sdfgsdfg.data.model.OpsViewerDto
+import net.sdfgsdfg.data.model.VOICE_PATH
+import net.sdfgsdfg.data.model.OpsVoiceDto
 import java.awt.Desktop
 import java.awt.EventQueue
 import java.awt.Toolkit
@@ -359,6 +361,12 @@ internal actual fun connectOpsSocket(
     )
 }
 
+internal actual fun requestVoice(
+    request: OpsVoiceDto, complete: (OpsVoiceDto) -> Unit, failed: (String) -> Unit,
+) = loadOpsData("ops-voice", "Voice request failed", complete, failed) {
+    postOpsJson<OpsVoiceDto>(VOICE_PATH, dashboardJson.encodeToString(request))
+}
+
 internal actual fun mutateIssue(
     request: IssueMutationRequestDto,
     onLoaded: (OpsIssuePatchDto) -> Unit,
@@ -433,12 +441,13 @@ private inline fun <reified T> postOpsJson(path: String, body: String = ""): T {
 
 private fun postOps(path: String, body: String = ""): Pair<Int, String> {
     var lastError: Throwable? = null
-    opsApiEndpoints().forEach { endpoint ->
+    val endpoints = opsApiEndpoints()
+    (if (path == VOICE_PATH || path == OPS_ISSUES_PATH) endpoints.take(1) else endpoints).forEach { endpoint ->
         runCatching {
             val response = opsHttp.send(
                 HttpRequest.newBuilder()
                     .uri(URI.create("$endpoint$path"))
-                    .timeout(Duration.ofSeconds(30))
+                    .timeout(Duration.ofSeconds(if (path == VOICE_PATH) 250 else 30))
                     .header("Content-Type", "application/json")
                     .applyOpsAuth()
                     .POST(HttpRequest.BodyPublishers.ofString(body))

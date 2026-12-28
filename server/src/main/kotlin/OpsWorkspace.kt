@@ -17,6 +17,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import net.sdfgsdfg.data.model.GENERAL_REPOSITORY_ID
 import net.sdfgsdfg.data.model.OpsRepositoryDto
 import net.sdfgsdfg.data.model.OpsViewerDto
 import net.sdfgsdfg.data.model.OpsWorkspaceActionDto
@@ -104,6 +105,16 @@ internal class OpsWorkspaceService(
     ) {
         val repositoryId = command.repositoryId ?: run {
             emit(command.event(OpsWorkspaceEventKindDto.SYNC, OpsWorkspaceEventStatusDto.ERROR, "Repository id is missing"))
+            return
+        }
+        if (repositoryId == GENERAL_REPOSITORY_ID && principal.viewer.canRunSessions()) {
+            val viewer = principal.viewer.userId
+            val root = generalWorkspace(viewer)
+            root.mkdirs()
+            val workspaceId = stableWorkspaceId(viewer, repositoryId)
+            WorkspaceTracker.trackWorkspace(viewer, "local", "General", workspaceId, repositoryId, root)
+            emit(command.event(OpsWorkspaceEventKindDto.SYNC, OpsWorkspaceEventStatusDto.SYNCHRONIZED,
+                "General ready", 100, repositoryId = repositoryId, workspaceId = workspaceId))
             return
         }
         // The trusted local checkout is an admin capability, not a remote-authenticated repository.
@@ -298,7 +309,7 @@ private fun JsonObject.number(key: String) = this[key]?.jsonPrimitive?.longOrNul
 private fun JsonObject.int(key: String) = this[key]?.jsonPrimitive?.intOrNull
 private fun JsonObject.bool(key: String) = this[key]?.jsonPrimitive?.booleanOrNull
 
-private fun stableWorkspaceId(viewerId: String, repositoryId: Long) = stableWorkspaceHash("$viewerId:$repositoryId")
+internal fun stableWorkspaceId(viewerId: String, repositoryId: Long) = stableWorkspaceHash("$viewerId:$repositoryId")
 
 internal fun repositoryCacheKey(viewerId: String, token: String) = "$viewerId:${stableWorkspaceHash(token)}"
 

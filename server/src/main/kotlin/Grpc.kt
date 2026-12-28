@@ -55,6 +55,11 @@ import net.sdfgsdfg.data.model.OpsPacingRangeDto
 import net.sdfgsdfg.data.model.SelfTestCaseDto
 import net.sdfgsdfg.data.model.SelfTestRequestDto
 import net.sdfgsdfg.data.model.SelfTestResultDto
+import net.sdfgsdfg.data.model.OpsVoiceDto
+import net.sdfgsdfg.data.model.VOICE_CLIP_SECONDS
+import net.sdfgsdfg.data.model.VOICE_BYTES_PER_SECOND
+import net.sdfgsdfg.data.model.VOICE_PASSAGE_BYTES
+import rpc.BotOuterClass.AudioFrame
 import rpc.BotGrpcKt
 import rpc.BotOuterClass.AskRequest
 import rpc.BotOuterClass.PacingRequest
@@ -155,6 +160,28 @@ internal class ServerPyBridge : AutoCloseable {
         val textChars: Int = 0,
     )
 
+    internal suspend fun voice(request: OpsVoiceDto): OpsVoiceDto {
+        require(request.pcm16.isEmpty() != request.text.isBlank()) { "Supply one clip or passage" }
+        val frame = AudioFrame.newBuilder()
+        if (request.pcm16.isNotEmpty()) {
+            val bytes = Base64.decode(request.pcm16)
+            require(bytes.size in 3200..VOICE_BYTES_PER_SECOND * VOICE_CLIP_SECONDS && bytes.size % 2 == 0)
+            frame.pcm16 = com.google.protobuf.ByteString.copyFrom(bytes)
+        } else {
+            require(request.text.encodeToByteArray().size <= VOICE_PASSAGE_BYTES)
+            frame.readAloud = request.text
+        }
+        val pcm = java.io.ByteArrayOutputStream()
+        var transcript = ""
+        botStub.withDeadlineAfter(240, TimeUnit.SECONDS).audioChat(flow { emit(frame.build()) }).collect { reply ->
+            if (reply.hasTranscript()) transcript = reply.transcript
+            if (reply.hasPcm16()) reply.pcm16.writeTo(pcm)
+            require(pcm.size() <= VOICE_BYTES_PER_SECOND * 240)
+        }
+        check(if (request.text.isBlank()) transcript.isNotBlank() else pcm.size() > 0)
+        return OpsVoiceDto(Base64.encode(pcm.toByteArray()), transcript)
+    }
+
     internal suspend fun pacingProfile(): OpsPacingProfileDto = botStub
         .getPacing(PacingRequest.getDefaultInstance())
         .let { profile ->
@@ -254,7 +281,7 @@ private fun ServerPyBridge.startAskJob(
  * ---------- REST → gRPC unary bridge ----------
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-private suspend fun ApplicationCall.respondWithHeartbeat(contentType: ContentType, heartbeat: String, payloads: Flow<String>) {
+internal suspend fun ApplicationCall.respondWithHeartbeat(contentType: ContentType, heartbeat: String, payloads: Flow<String>) {
     val label = "[gRPC][${response.headers["X-Backend-Ask-Id"] ?: "stream"}][${response.headers[ARCANA_RPC_ID_HEADER] ?: request.path()}]"
     val startedAt = System.nanoTime()
     fun elapsedMs() = (System.nanoTime() - startedAt) / 1_000_000

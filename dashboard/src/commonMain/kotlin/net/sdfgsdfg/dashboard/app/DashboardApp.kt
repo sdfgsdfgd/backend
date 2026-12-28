@@ -99,6 +99,7 @@ fun DashboardApp(
     var viewerResolved by remember { mutableStateOf(false) }
     var activeRunEvents by remember { mutableStateOf(emptyList<OpsRunEventDto>()) }
     var issueEditorActive by remember { mutableStateOf(false) }
+    var xDestination by remember { mutableStateOf<XDestination?>(null) }
     var freshXSignal by remember { mutableStateOf(0) }
     var lastAppliedSummary by remember { mutableStateOf<OpsSummaryDto?>(null) }
     val keyRouter = remember(windowKeys) { windowKeys ?: DashboardWindowKeyRouter() }
@@ -123,7 +124,7 @@ fun DashboardApp(
         val previous = lastAppliedSummary
         if (
             previous != null &&
-            previous.repos == summary.repos &&
+            previous.repos == summary.repos && previous.issueBoards == summary.issueBoards &&
             previous.fleet == summary.fleet && loadState is OpsLoadState.Ready &&
             summary.generatedAtMs - previous.generatedAtMs in -1_000L..1_000L
         ) {
@@ -147,6 +148,7 @@ fun DashboardApp(
         applySummary(
             previous.copy(
                 generatedAtMs = patch.generatedAtMs,
+                issueBoards = patch.issueBoards,
                 repos = previous.repos.map { repo ->
                     issuesByRepo[repo.id]?.let { repo.copy(issues = it.issues.mergeIssuePatch(repo.issues, patch.generatedAtMs)) } ?: repo
                 },
@@ -349,6 +351,13 @@ fun DashboardApp(
                             ArcanaSessionsTab(
                                 windowKeys = keyRouter,
                                 freshXSignal = freshXSignal,
+                                destination = xDestination,
+                                onDestinationOpened = { xDestination = null },
+                                onTracked = { patch ->
+                                    applyIssuePatch(patch)
+                                    selectedTab = DashboardTab.Issues
+                                    writeDashboardPref("ops.tab", selectedTab.name)
+                                },
                                 viewer = viewer,
                                 socketState = socketState,
                                 workspaceEvent = workspaceEvent,
@@ -416,6 +425,11 @@ fun DashboardApp(
                                                 pageWidth = pageWidth,
                                                 pageHeight = pageHeight,
                                                 canWriteIssues = viewer.issueWrite,
+                                                openX = {
+                                                    xDestination = it
+                                                    selectedTab = DashboardTab.Arcana
+                                                    writeDashboardPref("ops.tab", selectedTab.name)
+                                                },
                                                 onIssuePatch = { applyIssuePatch(it, "issues-mutation") },
                                                 onEditorActiveChanged = { issueEditorActive = it && visibleTab == DashboardTab.Issues },
                                             )

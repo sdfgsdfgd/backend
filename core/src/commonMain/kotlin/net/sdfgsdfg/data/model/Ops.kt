@@ -28,6 +28,7 @@ data class OpsSummaryDto(
     @SerialName("generated_at_ms") val generatedAtMs: Long,
     val repos: List<RepoHealthDto>,
     val fleet: FleetSnapshotDto? = null,
+    @SerialName("issue_boards") val issueBoards: List<IssueBoardDto> = emptyList(),
 )
 
 @Serializable
@@ -370,6 +371,7 @@ data class OpsSessionSummaryDto(
 data class OpsIssuePatchDto(
     @SerialName("generated_at_ms") val generatedAtMs: Long,
     val repos: List<RepoIssuePatchDto>,
+    @SerialName("issue_boards") val issueBoards: List<IssueBoardDto> = emptyList(),
 )
 
 @Serializable
@@ -669,6 +671,25 @@ data class OpsArtifactDto(
     val url: String? = null,
 )
 
+const val GENERAL_REPOSITORY_ID = -2L
+const val TODO_MODEL = "deepseek-flash:max"
+const val VOICE_PATH = "/api/ops/voice"
+const val VOICE_BYTES_PER_SECOND = 32000
+const val VOICE_CLIP_SECONDS = 60
+const val VOICE_PASSAGE_BYTES = 600
+
+@Serializable
+data class OpsVoiceDto(val pcm16: String = "", val text: String = "", val error: String? = null)
+
+@Serializable
+data class IssueBoardDto(
+    val id: String,
+    val name: String,
+    @SerialName("repository_id") val repositoryId: Long,
+    val automatic: Boolean = false,
+    val issues: IssueSummaryDto? = null,
+)
+
 @Serializable
 data class IssueSummaryDto(
     val todo: Int = 0,
@@ -714,6 +735,10 @@ data class IssueItemDto(
     @SerialName("created_at_ms") val createdAtMs: Long? = null,
     @SerialName("updated_at_ms") val updatedAtMs: Long? = null,
     @SerialName("completed_at_ms") val completedAtMs: Long? = null,
+    @SerialName("todo_since_ms") val todoSinceMs: Long? = null,
+    @SerialName("run_id") val runId: String? = null,
+    @SerialName("run_model") val runModel: String? = null,
+    @SerialName("run_result") val runResult: String? = null,
 )
 
 @Serializable
@@ -723,6 +748,9 @@ data class IssueMutationRequestDto(
     val id: String? = null,
     val status: String = "todo",
     val body: String? = null,
+    val model: String? = null,
+    @SerialName("expected_ms") val expectedMs: Long? = null,
+    @SerialName("request_id") val requestId: String? = null,
 )
 
 @Serializable

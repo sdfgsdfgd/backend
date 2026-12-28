@@ -384,7 +384,9 @@ esac
     }
 
     internal fun evictLeastRecentlyUsedRepository() {
-        val victim = repoDirs().minByOrNull(File::lastModified) ?: return
+        val pinned = IssueRepository.all().mapTo(mutableSetOf()) { it.root.absoluteFile }
+        val victim = repoDirs().filterNot { it.absoluteFile in pinned }.minByOrNull(File::lastModified)
+            ?: error("All workspace slots are tracked by Issues")
         val deleted = victim.deleteRecursively()
 
         if (!deleted) {

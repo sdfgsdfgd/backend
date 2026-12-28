@@ -1,5 +1,9 @@
 package net.sdfgsdfg.dashboard
 
+import net.sdfgsdfg.data.model.GENERAL_REPOSITORY_ID
+import net.sdfgsdfg.data.model.IssueMutationRequestDto
+import net.sdfgsdfg.data.model.OpsIssuePatchDto
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -169,6 +173,8 @@ import kotlin.math.roundToInt
 import kotlin.time.Clock
 import kotlin.time.Instant
 
+internal data class XDestination(val track: Boolean = false, val ticketRun: OpsSessionSummaryDto? = null)
+
 private enum class XPhase { REPOSITORIES, WORKSPACE, SESSION }
 // Reference identity keeps separate presses distinct even between composition frames.
 private class XSpacePress(val draft: TextFieldValue? = null, val audio: Boolean = false)
@@ -304,7 +310,7 @@ private val OpsSessionEventDto.xAffectsSessionControl get() = when (kind) {
     OpsSessionEventKindDto.LIFECYCLE,
     OpsSessionEventKindDto.ERROR,
     OpsSessionEventKindDto.PACING_PROFILE -> true
-    OpsSessionEventKindDto.STRUCTURED -> structured?.type == "session_state"
+    OpsSessionEventKindDto.STRUCTURED -> structured?.type in setOf("session_state", "input_accepted")
     OpsSessionEventKindDto.STREAM -> false
 }
 
@@ -483,6 +489,9 @@ private fun rememberXRuntimeView(ledger: XSessionLedger, runtimeId: String?): XR
 internal fun ArcanaSessionsTab(
     windowKeys: DashboardWindowKeyRouter,
     freshXSignal: Int,
+    destination: XDestination? = null,
+    onDestinationOpened: () -> Unit = {},
+    onTracked: (OpsIssuePatchDto) -> Unit = {},
     viewer: OpsViewerDto,
     socketState: OpsSocketState,
     workspaceEvent: OpsWorkspaceEventDto?,
@@ -494,9 +503,21 @@ internal fun ArcanaSessionsTab(
     modifier: Modifier = Modifier,
 ) {
     var phase by remember { mutableStateOf(XPhase.REPOSITORIES) }
-    var handledFreshXSignal by remember { mutableStateOf(0) }
+    var handledFreshXSignal by remember { mutableStateOf(freshXSignal) }
     var query by remember { mutableStateOf(TextFieldValue("")) }
-    var audioActive by remember { mutableStateOf(false) }
+    val voice = remember { XVoice() }
+    DisposableEffect(voice) { onDispose { voice.cancel() } }
+    var tracking by remember { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
+    var pendingInputCommand by remember { mutableStateOf<OpsSessionCommandDto?>(null) }
+    var inputSent by remember { mutableStateOf(false) }
+    fun finishVoice() = voice.transcribe { query = query.xInsertText(it) }
+    fun toggleVoice() {
+        when {
+            voice.recordingNow || voice.hasRetry -> finishVoice()
+            !voice.busy -> voice.record(::finishVoice)
+        }
+    }
     var repositories by remember { mutableStateOf(emptyList<XRepoPreview>()) }
     var cursorRepositoryId by remember { mutableStateOf(readDashboardPref(X_REPOSITORY_PREF)?.toLongOrNull()) }
     var selectedRepoId by remember { mutableStateOf(cursorRepositoryId) }
@@ -563,6 +584,7 @@ internal fun ArcanaSessionsTab(
         if (spacePress === press && query == draft.xInsertText(" ")) {
             query = draft
             spacePress = XSpacePress(audio = true)
+            voice.record(::finishVoice)
         }
     }
     var activeSessionId by remember { mutableStateOf<String?>(null) }
@@ -573,8 +595,10 @@ internal fun ArcanaSessionsTab(
         if (phase != XPhase.REPOSITORIES) repositories
         else repositories.filter { repo -> query.text.isBlank() || query.text.isSubsequenceOf("${repo.name} ${repo.description} ${repo.language}") }
     }
-    val composerMode = xComposerMode(query.text, audioActive || spacePress?.audio == true)
-    val selectedRepo = repositories.firstOrNull { it.id == selectedRepoId }
+    val composerMode = xComposerMode(query.text, voice.recordingNow)
+    val selectedRepo = if (selectedRepoId == GENERAL_REPOSITORY_ID)
+        XRepoPreview(GENERAL_REPOSITORY_ID, "General", "Fleet and repositories", "", 0, "")
+    else repositories.firstOrNull { it.id == selectedRepoId }
     val currentSelectedRepo by rememberUpdatedState(selectedRepo)
     val runtimeView = rememberXRuntimeView(sessionLedger, runtimeId)
     val sessionState = runtimeView.sessionState
@@ -739,7 +763,7 @@ internal fun ArcanaSessionsTab(
 
     fun clearComposer() {
         query = TextFieldValue("")
-        audioActive = false
+        voice.cancel()
         spacePress = null
     }
 
@@ -747,7 +771,7 @@ internal fun ArcanaSessionsTab(
         if (pendingStart != null) { startRetry++; return }
         composerError = null
         arcanaSubmitting = false
-        audioActive = false
+        voice.cancel()
         val targetAgent = XAgent.entries.first { it.wire == summary.agent }
         selectedAgent = targetAgent
         writeDashboardPref(X_AGENT_PREF, targetAgent.name)
@@ -940,6 +964,21 @@ internal fun ArcanaSessionsTab(
 
     LaunchedEffect(sessionLedger) {
         fun applySessionEvent(event: OpsSessionEventDto) {
+            val pending = pendingInputCommand
+            if (pending != null && pending.requestId == event.requestId) {
+                if (event.structured?.type == "input_accepted") {
+                    if (runtimeId == pending.runtimeId && query.text == pending.text) clearComposer()
+                    inputSent = false
+                    pendingInputCommand = null
+                    composerError = null
+                } else if (event.kind == OpsSessionEventKindDto.ERROR) {
+                    inputSent = false
+                    pendingInputCommand = null
+                    arcanaSubmitting = false
+                    recoverySubmitted = false
+                    composerError = event.text ?: "Input failed. Your draft is kept."
+                }
+            }
             if (event.kind == OpsSessionEventKindDto.ERROR && event.requestId?.let { it == modelChangeRequestId } == true) {
                 event.runtimeId?.let { modelChangeError = it to (event.text ?: "Model change failed.") }
             }
@@ -1054,8 +1093,16 @@ internal fun ArcanaSessionsTab(
         }
     }
 
-    fun openWorkspace() {
-        val repo = selectedRepo ?: return
+    fun openWorkspace(general: Boolean = false) {
+        val openGeneral = general || (!tracking && selectedAgent == XAgent.ARCANA && arcana.mode == OpsArcanaModeDto.GENERAL)
+        val repo = if (openGeneral) XRepoPreview(GENERAL_REPOSITORY_ID, "General", "", "", 0, "")
+            else selectedRepo ?: return
+        if (openGeneral) {
+            selectedAgent = XAgent.ARCANA
+            arcana = arcana.copy(mode = OpsArcanaModeDto.GENERAL)
+            selectedRepoId = GENERAL_REPOSITORY_ID
+        }
+        if (tracking && repo.id <= 0L) { composerError = "Choose a GitHub repository to add."; return }
         arcanaSubmitting = false
         composerError = null
         if (cursorRepositoryId != repo.id) {
@@ -1080,6 +1127,8 @@ internal fun ArcanaSessionsTab(
         workspaceStatus = XSyncUiState(XSyncStage.INITIALIZING, 0, "Preparing ${repo.name}…")
     }
     fun send(choice: String? = null) {
+        if (voice.recordingNow) { finishVoice(); return }
+        if (voice.busy || inputSent || (tracking && phase != XPhase.REPOSITORIES)) return
         if (choice != null && phase != XPhase.SESSION) return
         if (!connected) { reconnect(); return }
         if (phase == XPhase.REPOSITORIES && repositoryStatus.stage == XSyncStage.ERROR) { reconnect(); return }
@@ -1138,33 +1187,72 @@ internal fun ArcanaSessionsTab(
                 }
                 if (choice != null && (recoverySubmitted || inputUi.choices.none { it.value == choice })) return
                 if (choice == null && inputUi.choices.isNotEmpty()) return
-                if (!sendSessionCommand(
-                        OpsSessionCommandDto(
-                            requestId = "input-${Clock.System.now().toEpochMilliseconds()}",
-                            action = OpsSessionActionDto.INPUT,
-                            workspaceId = workspaceId,
-                            agent = selectedAgent.wire,
-                            runtimeId = runtime,
-                            sessionId = activeSessionId,
-                            text = choice ?: query.text,
-                        ),
+                val text = choice ?: query.text
+                val command = pendingInputCommand?.takeIf { it.text == text && it.runtimeId == runtime }
+                    ?: OpsSessionCommandDto(
+                        requestId = "input-${Clock.System.now().toEpochMilliseconds()}",
+                        action = OpsSessionActionDto.INPUT, workspaceId = workspaceId,
+                        agent = selectedAgent.wire, runtimeId = runtime, sessionId = activeSessionId, text = text,
                     )
-                ) {
+                if (!sendSessionCommand(command)) {
                     composerError = "Input was not sent. Your draft is kept. Retry to send it."
                     sessionMessage = composerError!!
                     return
                 }
                 arcanaSubmitting = selectedAgent == XAgent.ARCANA
-                if (choice == null) clearComposer() else recoverySubmitted = true
+                pendingInputCommand = command
+                inputSent = true
+                if (choice != null) recoverySubmitted = true
             }
         }
     }
+    LaunchedEffect(inputSent, pendingInputCommand) {
+        if (inputSent) {
+            delay(12_000)
+            inputSent = false
+            arcanaSubmitting = false
+            recoverySubmitted = false
+            composerError = "No acknowledgement. Retry to check the same input."
+        }
+    }
+    LaunchedEffect(phase, runtimeId) {
+        voice.cancel()
+        pendingInputCommand = null
+        inputSent = false
+    }
+    LaunchedEffect(destination, connected, freshXSignal) {
+        val target = destination ?: return@LaunchedEffect
+        if (!connected) return@LaunchedEffect
+        tracking = target.track
+        when {
+            target.ticketRun != null -> resume(target.ticketRun)
+            !tracking -> openWorkspace(general = true)
+        }
+        onDestinationOpened()
+    }
+    LaunchedEffect(tracking, workspaceStatus.stage, workspaceId) {
+        if (!tracking || workspaceStatus.stage != XSyncStage.SYNCHRONIZED || workspaceId == null || adding) return@LaunchedEffect
+        val id = selectedRepoId ?: return@LaunchedEffect
+        adding = true
+        mutateIssue(IssueMutationRequestDto("track", id.toString()), {
+            adding = false
+            tracking = false
+            onTracked(it)
+        }, {
+            adding = false
+            phase = XPhase.REPOSITORIES
+            composerError = it
+        })
+    }
     fun back() {
         arcanaSubmitting = false
-        audioActive = false
+        voice.cancel()
         when (phase) {
             XPhase.REPOSITORIES -> Unit
-            XPhase.WORKSPACE -> phase = XPhase.REPOSITORIES
+            XPhase.WORKSPACE -> {
+                phase = XPhase.REPOSITORIES
+                if (selectedRepoId == GENERAL_REPOSITORY_ID) arcana = arcana.copy(mode = OpsArcanaModeDto.WORKSPACE)
+            }
             XPhase.SESSION -> {
                 selectedSessionKey = runtimeId
                 phase = XPhase.WORKSPACE
@@ -1180,6 +1268,7 @@ internal fun ArcanaSessionsTab(
     }
     LaunchedEffect(freshXSignal) {
         if (freshXSignal > handledFreshXSignal) {
+            tracking = false
             resetToRepositories()
             handledFreshXSignal = freshXSignal
         }
@@ -1199,9 +1288,13 @@ internal fun ArcanaSessionsTab(
             ),
         )
     }
+    LaunchedEffect(windowFocused) {
+        if (!windowFocused && voice.recordingNow) voice.cancel()
+    }
     val currentXKeyHandler = rememberUpdatedState<(KeyEvent) -> Boolean?> { event ->
         val modified = event.isCtrlPressed || event.isShiftPressed || event.isAltPressed || event.isMetaPressed
         val handled = if (event.key == Key.Spacebar && event.type == KeyEventType.KeyUp && spacePress != null) {
+            if (spacePress?.audio == true && voice.recordingNow) finishVoice()
             spacePress = null
             true
         } else if (event.type == KeyEventType.Unknown && event.utf16CodePoint == ' '.code && spacePress != null) {
@@ -1238,20 +1331,24 @@ internal fun ArcanaSessionsTab(
                     true
                 } else false
                 Key.Spacebar -> when {
-                    inputUi.choices.isNotEmpty() -> false
+                    phase == XPhase.REPOSITORIES || inputUi.choices.isNotEmpty() || !inputUi.enabled || voice.busy -> false
                     spacePress != null -> true
-                    !modified -> {
+                    !modified && !voice.recordingNow && !voice.hasRetry -> {
                         spacePress = XSpacePress(query)
                         false
                     }
                     event.isCtrlPressed && !event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed -> {
-                        audioActive = !audioActive
+                        toggleVoice()
                         spacePress = XSpacePress()
                         true
                     }
                     else -> false
                 }
-                Key.Escape -> if (!modified && phase != XPhase.REPOSITORIES) { back(); true } else false
+                Key.Escape -> when {
+                    !modified && (voice.active || voice.hasRetry) -> { voice.cancel(); true }
+                    !modified && phase != XPhase.REPOSITORIES -> { back(); true }
+                    else -> false
+                }
                 Key.Enter, Key.NumPadEnter -> if (!modified && inputUi.choices.isEmpty()) { send(); true } else false
                 else -> {
                     val digit = event.utf16CodePoint
@@ -1325,6 +1422,28 @@ internal fun ArcanaSessionsTab(
         ) {
             val wide = maxWidth >= 980.dp
             Column(Modifier.fillMaxSize()) {
+            if (phase == XPhase.REPOSITORIES) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { tracking = false; openWorkspace(general = true) }, enabled = connected) {
+                        Text("General", color = cyan)
+                    }
+                    TextButton(onClick = { openWorkspace() }, enabled = selectedRepo != null && connected) {
+                        Text(if (tracking) "Add ${selectedRepo?.name.orEmpty()} to Issues" else "Open workspace", color = amber)
+                    }
+                    if (tracking) TextButton(onClick = { tracking = false }) { Text("Cancel", color = muted) }
+                    Text(if (tracking) "Select a repository to track" else
+                        "${if (arcana.auto) "Automatic" else "Manual"} · ${if (arcana.sandbox) "Sandbox" else "Direct edits"} · ${if (arcana.indexSync) "Sync indexes" else "Skip indexing"}",
+                        fontSize = 11.sp, color = muted, maxLines = 1)
+                }
+            } else if (inputUi.choices.isEmpty() && !tracking) {
+                val revision = sessionLedger.presentationRevision(runtimeId)
+                val response = remember(runtimeId, revision) {
+                    sessionLedger.lastOrNull { it.runtimeId == runtimeId && it.structured?.type == "agent_response" }
+                        ?.structured?.payload?.let { it.field("text").ifBlank { it.field("summary") } }.orEmpty()
+                }
+                XVoicePanel(voice, query.text.ifBlank { response }, inputUi.enabled && !inputSent,
+                    ::toggleVoice, voice::cancel)
+            }
             AnimatedVisibility(
                 visible = activeSessions.isNotEmpty(),
                 enter = fadeIn(tween(520)) + expandVertically(tween(620, easing = FastOutSlowInEasing)),
@@ -1358,7 +1477,7 @@ internal fun ArcanaSessionsTab(
                         onRepoSelected = { selectedRepoId = it },
                         onSessionSelected = ::resume,
                         onQueryChanged = { query = it },
-                        onAudioToggle = { audioActive = !audioActive },
+                        onAudioToggle = ::toggleVoice,
                         onArcanaActivityObserved = { arcanaSubmitting = false },
                         onSend = ::send,
                     )
@@ -1387,7 +1506,7 @@ internal fun ArcanaSessionsTab(
                         onRepoSelected = { selectedRepoId = it },
                         onSessionSelected = ::resume,
                         onQueryChanged = { query = it },
-                        onAudioToggle = { audioActive = !audioActive },
+                        onAudioToggle = ::toggleVoice,
                         onArcanaActivityObserved = { arcanaSubmitting = false },
                         onSend = ::send,
                     )
@@ -1556,7 +1675,7 @@ private fun XArcanaRecipe(
         Row(
             Modifier
                 .width(204.dp)
-                .height(38.dp)
+                .height(44.dp)
                 .background(
                     Brush.verticalGradient(
                         listOf(Color(0xB6252A31), Color(0xC70A0F15), Color(0xDC080A0E)),

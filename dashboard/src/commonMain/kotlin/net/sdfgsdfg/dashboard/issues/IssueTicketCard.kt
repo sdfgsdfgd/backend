@@ -33,6 +33,7 @@ internal fun IssueTicketCard(
     dragTone: Float = 0f,
     animatedFreshness: Boolean = true,
     onEdit: (() -> Unit)? = null,
+    onRun: (() -> Unit)? = null,
     onArchive: (() -> Unit)? = null,
 ) {
     val timestamp = issue.updatedAtMs ?: issue.createdAtMs ?: issue.completedAtMs
@@ -88,6 +89,14 @@ internal fun IssueTicketCard(
             }
             issue.notes.visibleNotes(issue.description)?.let {
                 Text(it, color = muted, fontSize = 10.sp, lineHeight = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            if (onRun != null) {
+                val label = when {
+                    issue.runResult != null -> "View result"
+                    issue.runId != null -> "Open run in X"
+                    else -> "Run with Arcana"
+                }
+                MiniActionPill(label, cyan, onRun)
             }
         }
     }

@@ -1,6 +1,10 @@
 package net.sdfgsdfg
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.flow.flow
+import net.sdfgsdfg.data.model.OpsVoiceDto
+import net.sdfgsdfg.data.model.VOICE_PATH
+import net.sdfgsdfg.data.model.canRunSessions
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.ApplicationCall
@@ -107,7 +111,10 @@ internal fun readFleetSnapshot(file: File = fleetSnapshotFile): FleetSnapshotDto
     }.getOrNull()
 
 internal fun OpsSummaryDto.forViewer(viewer: OpsViewerDto) =
-    if (fleet == null || viewer.role == "admin") this else copy(fleet = null)
+    if (viewer.role == "admin") this else copy(fleet = null, issueBoards = emptyList(),
+        repos = repos.map { it.copy(issues = it.issues.withoutRunDetails()) })
+
+internal fun IssueSummaryDto.withoutRunDetails() = copy(items = items.map { it.copy(runResult = null, runId = null, runModel = null) })
 
 private val opsZoneId = ZoneId.of("Australia/Melbourne")
 private val opsTimeFormatter = DateTimeFormatter
@@ -191,6 +198,7 @@ internal fun Route.opsRoutes(
     opsSocketHub: OpsSocketHub? = null,
     opsHttp: HttpClient? = null,
     workspaceCommands: OpsWorkspaceCommandHandler? = null,
+    voiceBridge: ServerPyBridge? = null,
 ) {
     val http = opsHttp ?: HttpClient.newHttpClient()
     val socketHub = opsSocketHub ?: OpsSocketHub()
@@ -223,6 +231,7 @@ internal fun Route.opsRoutes(
     ))
 
     socketHub.configure(::summary, workspaceCommands ?: OpsWorkspaceService(http))
+    if (!localPreview && opsSocketHub != null) socketHub.startIssueDispatch()
     opsGithubAuthRoutes(http, ::allowed)
 
     suspend fun ApplicationCall.respondJsonArtifact(file: File) {
@@ -318,12 +327,40 @@ internal fun Route.opsRoutes(
         call.respondText("""{"ok":true}""", ContentType.Application.Json, HttpStatusCode.Accepted)
     }
 
+    post(VOICE_PATH) {
+        if (!allowed(call) || !viewer(call).canRunSessions()) {
+            call.respondText("Voice requires an operator session", status = HttpStatusCode.Forbidden)
+            return@post
+        }
+        val request = runCatching {
+            val body = call.receiveText()
+            require(body.length <= 2_570_000)
+            opsJson.decodeFromString<OpsVoiceDto>(body)
+        }.getOrElse {
+            call.respondText("Invalid voice request", status = HttpStatusCode.BadRequest)
+            return@post
+        }
+        call.respondWithHeartbeat(ContentType.Application.Json, " ", flow {
+            val result = try {
+                requireNotNull(voiceBridge).voice(request)
+            } catch (error: io.grpc.StatusException) {
+                OpsVoiceDto(error = error.status.description?.take(140) ?: "Voice request failed")
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                OpsVoiceDto(error = "No voice result. Check the clip and retry.")
+            }
+            emit(opsJson.encodeToString(result))
+        })
+    }
+
     post(OPS_ISSUES_PATH) {
         if (!allowed(call)) {
             call.respondText("Not Found", status = HttpStatusCode.NotFound)
             return@post
         }
-        if (!viewer(call).canWriteIssues()) {
+        val operator = viewer(call)
+        if (!operator.canWriteIssues()) {
             call.respondText("Issue mutations require admin viewer", status = HttpStatusCode.Forbidden)
             return@post
         }
@@ -334,7 +371,20 @@ internal fun Route.opsRoutes(
             call.respondText("Invalid issue mutation JSON", status = HttpStatusCode.BadRequest)
             return@post
         }
-        runCatching { withContext(Dispatchers.IO) { mutateArcanaIssue(mutation) } }.getOrElse {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                when (mutation.op) {
+                    "track" -> IssueRepository.configure(mutation.repo, operator.userId)
+                    "automation" -> {
+                        require(mutation.status in setOf("on", "off"))
+                        IssueRepository.configure(mutation.repo, operator.userId, mutation.status == "on")
+                    }
+                    "run" -> socketHub.runTicket(operator, mutation)
+                    "create", "update", "move", "archive", "restore" -> mutateArcanaIssue(mutation)
+                    else -> error("Unknown issue operation")
+                }
+            }
+        }.getOrElse {
             call.respondText(it.message ?: "Issue mutation failed", status = HttpStatusCode.BadRequest)
             return@post
         }
@@ -555,6 +605,7 @@ private fun opsSummary(
     return OpsSummaryDto(
         generatedAtMs = System.currentTimeMillis(),
         fleet = readFleetSnapshot(),
+        issueBoards = IssueRepository.all().map { it.board() },
         repos = listOf(
             RepoHealthDto(
                 id = "backend",
@@ -1224,7 +1275,7 @@ internal fun localArcanaIssues(repoRoot: File): IssueSummaryDto = runCatching {
 private fun repoIssues(repoRoot: File, githubRepo: String, githubIssues: (String) -> IssueSummaryDto) =
     localArcanaIssues(repoRoot) + githubIssues(githubRepo)
 
-private fun mutateArcanaIssue(request: IssueMutationRequestDto) {
+internal fun mutateArcanaIssue(request: IssueMutationRequestDto) {
     val python = arcanaRepo.resolve(".venv/bin/python").takeIf(File::canExecute)?.path ?: "python3"
     val process = ProcessBuilder(python, "-m", "commands.issues", "--mutate-json")
         .apply {
@@ -1316,6 +1367,10 @@ private fun JsonObject.issueItem(source: String, sourceLabel: String) = statusTe
         createdAtMs = long("created_at_ms"),
         updatedAtMs = long("updated_at_ms"),
         completedAtMs = long("completed_at_ms"),
+        todoSinceMs = long("todo_since_ms"),
+        runId = text("run_id"),
+        runModel = text("run_model"),
+        runResult = text("run_result"),
     )
 }
 

@@ -41,7 +41,7 @@ service Bot {
     // 3) Scrape a web page
     rpc Scrape (ScrapeRequest) returns (ScrapeReply);
 
-    // 4) Bi‑di audio streaming - (not implemented yet)
+    // 4) ChatGPT Dictate and Read Aloud. PCM is mono signed 16-bit little-endian at 16 kHz.
     rpc AudioChat (stream AudioFrame) returns (stream AudioReply);
 
     // 5) Lightweight health probe that exercises Ask end-to-end
@@ -96,12 +96,15 @@ message ScrapeReply {
 message AudioFrame {
     bytes opus = 1;
     int64 seq = 2;
+    bytes pcm16 = 3;
+    string read_aloud = 4;
 }
 
 message AudioReply {
     oneof payload {
         string transcript = 1;
         string tts_mp3 = 2;
+        bytes pcm16 = 3;
     }
 }
 

@@ -37,6 +37,8 @@ internal data class IssueRepoModel(
     val role: String,
     val note: String?,
     val issues: IssueSummaryDto,
+    val repositoryId: Long? = null,
+    val automatic: Boolean = false,
 )
 
 @Immutable
@@ -46,28 +48,26 @@ internal data class IssueEventModel(
 )
 
 internal fun OpsSummaryDto.issueBoardModel(): IssueBoardModel {
+    val boards = issueBoards.associateBy { it.id }
     val issueRepos = repos.map { repo ->
-        IssueRepoModel(
-            id = repo.id,
-            name = repo.name,
-            role = repo.role,
-            note = repo.note,
-            issues = repo.issues.copy(events = emptyList()),
-        )
+        val settings = boards[repo.id]
+        IssueRepoModel(repo.id, repo.name, repo.role, repo.note, repo.issues,
+            settings?.repositoryId, settings?.automatic == true)
+    } + issueBoards.mapNotNull { board ->
+        board.issues?.let { IssueRepoModel(board.id, board.name, "Tracked", null, it,
+            board.repositoryId, board.automatic) }
     }
     return IssueBoardModel(
         generatedAtMs = generatedAtMs,
-        repos = issueRepos,
-        events = repos.zip(issueRepos).flatMap { (repo, issueRepo) ->
-            repo.issues.events.map { IssueEventModel(issueRepo, it) }
-        },
+        repos = issueRepos.map { it.copy(issues = it.issues.copy(events = emptyList())) },
+        events = issueRepos.flatMap { repo -> repo.issues.events.map { IssueEventModel(repo, it) } },
     )
 }
 
 @Composable
 internal fun rememberIssueBoardModel(summary: OpsSummaryDto): IssueBoardModel {
     val previous = remember { arrayOf<IssueBoardModel?>(null) }
-    val next = remember(summary.generatedAtMs, summary.repos) {
+    val next = remember(summary.generatedAtMs, summary.repos, summary.issueBoards) {
         val model = summary.issueBoardModel()
         previous[0]?.let {
             model.copy(
@@ -113,6 +113,7 @@ internal fun IssueSummaryDto.mergeIssuePatch(previous: IssueSummaryDto, nowMs: L
 internal fun IssueRepoModel.issueCode(issue: IssueItemDto) = issueCode(issue.id)
 
 internal fun IssueRepoModel.issueCode(id: String): String {
+    if (id.issueRepoPrefixOrNull() != null) return id
     val prefix = id.issueRepoPrefixOrNull() ?: issueRepoPrefix()
     id.issueNumberOrNull(prefix)?.let { return "$prefix-${it.toString().padStart(3, '0')}" }
     val index = issues.items.indexOfFirst { it.id == id }.coerceAtLeast(0)

@@ -32,6 +32,12 @@ compose.desktop {
             packageVersion = "1.0.0"
             macOS {
                 bundleID = "net.sdfgsdfg.dashboard.desktop"
+                infoPlist {
+                    extraKeysRawXml = """
+                        <key>NSMicrophoneUsageDescription</key>
+                        <string>Record short clips for ChatGPT dictation into your Arcana draft.</string>
+                    """.trimIndent()
+                }
             }
         }
     }

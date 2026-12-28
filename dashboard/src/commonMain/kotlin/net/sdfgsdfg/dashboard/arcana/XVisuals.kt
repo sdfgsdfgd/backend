@@ -1,5 +1,9 @@
 package net.sdfgsdfg.dashboard
 
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -251,7 +255,7 @@ internal fun XSkeuoText(
         0.60f to color,
         1f to low,
     )
-    Box(modifier.graphicsLayer { clip = false }) {
+    Box(modifier.clearAndSetSemantics { text = AnnotatedString(value) }.graphicsLayer { clip = false }) {
         Text(value, style = base, color = hi.copy(alpha = 0.14f), maxLines = maxLines, overflow = TextOverflow.Ellipsis, modifier = Modifier.blur(4.dp))
         Text(
             value,

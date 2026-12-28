@@ -74,6 +74,8 @@ private data class IssueBoardActions(
     val archiveIssue: (IssueRepoModel, IssueItemDto) -> Unit,
     val archive: (IssueRepoModel) -> Unit,
     val moveIssue: (IssueRepoModel, IssueItemDto, String) -> Unit,
+    val run: (IssueRepoModel, IssueItemDto) -> Unit,
+    val automation: (IssueRepoModel) -> Unit,
 )
 
 @Composable
@@ -89,10 +91,12 @@ internal fun IssuePanels(
     onArchiveIssue: (IssueRepoModel, IssueItemDto) -> Unit,
     onArchive: (IssueRepoModel) -> Unit,
     onMoveIssue: (IssueRepoModel, IssueItemDto, String) -> Unit,
+    onRun: (IssueRepoModel, IssueItemDto) -> Unit,
+    onAutomation: (IssueRepoModel) -> Unit,
 ) {
     val sortedRepos = remember(repos) { repos.sortedByDescending { it.issues.active } }
-    val actions = remember(onCreate, onEdit, onArchiveIssue, onArchive, onMoveIssue) {
-        IssueBoardActions(onCreate, onEdit, onArchiveIssue, onArchive, onMoveIssue)
+    val actions = remember(onCreate, onEdit, onArchiveIssue, onArchive, onMoveIssue, onRun, onAutomation) {
+        IssueBoardActions(onCreate, onEdit, onArchiveIssue, onArchive, onMoveIssue, onRun, onAutomation)
     }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         sortedRepos.forEach { repo ->
@@ -149,6 +153,10 @@ private fun IssuePanel(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (canWriteIssues && repo.repositoryId != null) {
+                        MiniActionPill(if (repo.automatic) "Auto TODO · on" else "Auto TODO · off",
+                            if (repo.automatic) green else muted) { actions.automation(repo) }
+                    }
                     source.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -369,7 +377,8 @@ private fun IssueTicket(
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
         label = "issue-new-card-drag-lift",
     )
-    val editable = canWriteIssues && issue.source == "arcana"
+    val editable = canWriteIssues && issue.source == "arcana" &&
+        !(issue.runId != null && issue.status == "wip" && issue.runResult == null)
     val interactionModifier = if (!editable) {
         Modifier
     } else {
@@ -504,6 +513,9 @@ private fun IssueTicket(
             else -> 0f
         },
         animatedFreshness = false,
+        onRun = if (canWriteIssues && issue.source == "arcana" && (issue.status == "todo" || issue.runId != null)) {
+            { actions.run(repo, issue) }
+        } else null,
         onEdit = if (editable) {
             { actions.edit(repo, issue) }
         } else null,

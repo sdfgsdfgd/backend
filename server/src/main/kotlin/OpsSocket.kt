@@ -13,6 +13,21 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import net.sdfgsdfg.data.model.IssueMutationRequestDto
+import net.sdfgsdfg.data.model.OpsAgentDto
+import net.sdfgsdfg.data.model.OpsSessionStateDto
+import net.sdfgsdfg.data.model.OpsArcanaModeDto
+import net.sdfgsdfg.data.model.OpsSessionEventKindDto
+import net.sdfgsdfg.data.model.OpsViewerDto
+import net.sdfgsdfg.data.model.TODO_MODEL
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
@@ -156,6 +171,127 @@ internal class OpsSocketHub(
 
     fun broadcastSummary() {
         if (clients.isNotEmpty()) summaryBroadcastRequests.tryEmit(Unit)
+    }
+
+    private val ticketLock = Mutex()
+    private val activeTickets = ConcurrentHashMap<String, TicketRun>()
+
+    private fun ownsFleet() = File("/run/backend-fleet/primary").isFile
+
+    fun startIssueDispatch() {
+        scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                try {
+                    if (ownsFleet()) {
+                        for (repo in IssueRepository.all()) {
+                            if (!ownsFleet()) break
+                            val now = System.currentTimeMillis()
+                            val tickets = localArcanaIssues(repo.root).items
+                            for (ticket in tickets) {
+                                if (ticket.status == "wip" && ticket.runId != null && ticket.runResult == null &&
+                                    ticket.runId !in activeTickets.keys && now - (ticket.updatedAtMs ?: now) > 420_000) {
+                                    mutateArcanaIssue(IssueMutationRequestDto("finish", repo.id, ticket.id, "blocked",
+                                        "The run was interrupted. Return to TODO to retry.", requestId = ticket.runId))
+                                    broadcastIssuePatch()
+                                }
+                            }
+                            val enabled = repo.enabledSince ?: continue
+                            val viewer = repo.operator ?: continue
+                            val pending = tickets.firstOrNull { it.status == "todo" && it.runId == null &&
+                                (it.todoSinceMs ?: 0L) > enabled } ?: continue
+                            if (activeTickets.isEmpty()) {
+                                runTicket(OpsViewerDto(userId = viewer), IssueMutationRequestDto(
+                                    "run", repo.id, pending.id, expectedMs = pending.updatedAtMs,
+                                ), automatic = true)
+                            }
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    println("[issues] Dispatch deferred: ${error.message?.take(150)}")
+                }
+                delay(15_000)
+            }
+        }
+    }
+
+    suspend fun runTicket(operator: OpsViewerDto, request: IssueMutationRequestDto, automatic: Boolean = false) {
+        check(ownsFleet()) { "Issue runs require the elected primary" }
+        val service = sessionHandler as? OpsSessionService ?: error("Session service unavailable")
+        val model = request.model ?: TODO_MODEL
+        require(model == TODO_MODEL || model == "latest-instant" || model == "deepseek-flash:off")
+        val run = ticketLock.withLock {
+            check(activeTickets.values.none { it.repo.id == request.repo }) { "Arcana is already working on this repository." }
+            val repo = IssueRepository.all().single { it.id == request.repo }
+            require(repo.root.resolve(".git").exists()) { "Open the repository in X to prepare this checkout" }
+            val ticket = localArcanaIssues(repo.root).items.single { it.id == request.id }
+            require(ticket.status == "todo" && ticket.updatedAtMs == request.expectedMs) { "Ticket changed. Refresh the board." }
+            if (automatic) {
+                require(repo.operator == operator.userId && (ticket.todoSinceMs ?: 0) > (repo.enabledSince ?: Long.MAX_VALUE))
+            }
+            val run = TicketRun(repo, ticket.id, UUID.randomUUID().toString(),
+                "${ticket.id} · ${ticket.title}\n${ticket.description}\n${ticket.notes}".take(6000))
+            mutateArcanaIssue(request.copy(op = "claim", requestId = run.id, model = model))
+            activeTickets[run.id] = run
+            run
+        }
+        broadcastIssuePatch()
+        scope.launch(Dispatchers.IO) {
+            val viewer = operator.userId
+            val principal = OpsSocketPrincipal(operator, null)
+            val command = OpsSessionCommandDto(
+                requestId = "ticket-${run.id}", action = OpsSessionActionDto.CREATE_SESSION,
+                workspaceId = stableWorkspaceId(viewer, run.repo.repositoryId), agent = OpsAgentDto.ARCANA,
+                text = run.prompt, model = model, noPace = false, arcanaMode = OpsArcanaModeDto.ISSUES,
+                auto = true, indexSync = false, sandbox = false,
+            )
+            val done = CompletableDeferred<Unit>()
+            var status = "blocked"
+            var result = "Arcana exited without a reviewable result."
+            try {
+                check(ownsFleet())
+                service.start(principal, command, { event ->
+                    val fields = event.structured?.payload
+                    if (event.structured?.type == "agent_response" && fields != null) {
+                        val text = fields["text"]?.jsonPrimitive?.contentOrNull
+                        if (!text.isNullOrBlank()) {
+                            status = if (fields["ticket_status"]?.jsonPrimitive?.contentOrNull == "review") "review" else "blocked"
+                            result = text
+                        }
+                    }
+                    if (event.kind == OpsSessionEventKindDto.ERROR || event.exitCode != null ||
+                        event.state == OpsSessionStateDto.STOPPED || event.state == OpsSessionStateDto.INTERRUPTED) {
+                        if (event.exitCode != 0 || event.kind == OpsSessionEventKindDto.ERROR) {
+                            status = "blocked"
+                            result = event.cause?.detail ?: event.text ?: "Stopped before completion"
+                        }
+                        done.complete(Unit)
+                    }
+                    broadcastViewer(viewer, event.message())
+                }, resume = false, ticket = run)
+                withTimeout(360_000) {
+                    while (!done.isCompleted) {
+                        check(ownsFleet()) { "Primary role changed" }
+                        withTimeoutOrNull(1000) { done.await() }
+                    }
+                }
+            } catch (error: Exception) {
+                withContext(NonCancellable) {
+                    service.handle(principal, command.copy(action = OpsSessionActionDto.STOP, runtimeId = run.id)) {}
+                }
+                status = "blocked"
+                result = if (error is TimeoutCancellationException) "Six-minute run budget reached" else error.message ?: "Run interrupted"
+            } finally {
+                try {
+                    if (ownsFleet()) {
+                        mutateArcanaIssue(request.copy(op = "finish", requestId = run.id, status = status, body = result))
+                        broadcastIssuePatch()
+                    }
+                } finally {
+                    activeTickets.remove(run.id)
+                }
+            }
+        }
     }
 
     fun broadcastIssuePatch() {
@@ -322,7 +458,14 @@ internal class OpsSocketHub(
     }
 
     private suspend fun Client.send(message: OpsSocketMessageDto) {
-        val visible = message.summary?.let { message.copy(summary = it.forViewer(principal.viewer)) } ?: message
+        val visible = when {
+            message.summary != null -> message.copy(summary = message.summary!!.forViewer(principal.viewer))
+            message.issuePatch != null && !principal.viewer.canRunSessions() -> message.copy(issuePatch =
+                message.issuePatch!!.copy(issueBoards = emptyList(), repos = message.issuePatch!!.repos.map {
+                    it.copy(issues = it.issues.withoutRunDetails())
+                }))
+            else -> message
+        }
         try {
             withTimeout(opsSocketSendTimeoutMs) {
                 sendLock.withLock { session.send(json.encodeToString(visible)) }
@@ -369,6 +512,7 @@ private fun OpsSummaryDto.issuePatchMessage() =
 
 internal fun OpsSummaryDto.issuePatch() = OpsIssuePatchDto(
     generatedAtMs = generatedAtMs,
+    issueBoards = issueBoards,
     repos = repos.map { RepoIssuePatchDto(it.id, it.issues.issuePatch(generatedAtMs)) },
 )
 
