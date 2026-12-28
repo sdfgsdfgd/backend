@@ -190,6 +190,9 @@ enum class OpsSessionActionDto {
     @SerialName("input")
     INPUT,
 
+    @SerialName("select_model")
+    SELECT_MODEL,
+
     @SerialName("interrupt")
     INTERRUPT,
 
@@ -230,6 +233,7 @@ data class OpsSessionEventDto(
     val cause: OpsSessionCauseDto? = null,
     @SerialName("checkpoint_round") val checkpointRound: Int? = null,
     val resumable: Boolean = false,
+    val model: String? = null,
 )
 
 @Serializable

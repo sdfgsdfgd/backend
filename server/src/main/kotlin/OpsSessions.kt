@@ -49,6 +49,10 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.time.Instant
 import java.util.ArrayDeque
 import java.util.Base64
@@ -65,6 +69,7 @@ private const val sessionReplayLimit = 4_000
 private const val sessionInputLimit = 100_000
 private const val terminalRuntimeReplayGraceMs = 15 * 60_000L
 private const val arcanaEventPrefix = "@@ARCANA_EVENT_V1@@"
+private const val modelFileEnv = "ARCANA_MODEL_FILE"
 
 internal fun interface OpsSessionCommandHandler {
     suspend fun handle(
@@ -109,6 +114,8 @@ internal class OpsSessionService(
         @Volatile private var endCause: OpsSessionCauseDto? = null
         @Volatile private var checkpointRound: Int? = null
         private var lastOperation: OpsSessionCauseDto? = null
+        private var nextModel = request.model?.takeIf { agent == OpsAgentDto.ARCANA }
+            ?.let { ArcanaModelOption.fromWire(it)?.wire }
         private val processReady = CompletableDeferred<OpsAgentProcess>()
         val requestId get() = request.requestId
 
@@ -181,6 +188,18 @@ internal class OpsSessionService(
             val target = target()
             stream(OpsSessionChannelDto.STDIN, text)
             target.input(text)
+        }
+
+        suspend fun selectModel(model: String?, commandRequestId: String) = commandLock.withLock {
+            val current = ArcanaModelOption.fromWire(nextModel)?.takeIf { state.isActiveRuntime }
+                ?: error("No live Arcana model selection is available")
+            val option = ArcanaModelOption.fromWire(model) ?: error("Unsupported Arcana model")
+            require(option.family.transport == current.family.transport) { "Select a model on the current transport" }
+            target().selectModel(option.wire)
+            record(OpsSessionEventKindDto.STRUCTURED, OpsSessionChannelDto.SYSTEM, null,
+                structured = OpsStructuredEventDto(type = "model", phase = "session", payload = buildJsonObject {}),
+                eventRequestId = commandRequestId,
+            ) { nextModel = option.wire }
         }
 
         suspend fun interrupt() = commandLock.withLock {
@@ -264,6 +283,7 @@ internal class OpsSessionService(
             text: String?,
             exitCode: Int? = null,
             structured: OpsStructuredEventDto? = null,
+            eventRequestId: String = requestId,
             update: () -> Unit = {},
         ) = eventLock.withLock {
             update()
@@ -278,7 +298,7 @@ internal class OpsSessionService(
                 else -> null
             }
             val event = OpsSessionEventDto(
-                requestId = requestId,
+                requestId = eventRequestId,
                 kind = kind,
                 runtimeId = id,
                 sessionId = sessionId,
@@ -294,6 +314,7 @@ internal class OpsSessionService(
                 cause = cause,
                 checkpointRound = checkpointRound,
                 resumable = sessionId != null && request.arcanaMode != OpsArcanaModeDto.GENERAL,
+                model = nextModel,
             )
             if (kind in setOf(OpsSessionEventKindDto.LIFECYCLE, OpsSessionEventKindDto.ERROR) ||
                 structured?.type == "session_state" || structured?.startsOperation() == true) {
@@ -328,6 +349,8 @@ internal class OpsSessionService(
                     require(text.length <= sessionInputLimit) { "Session input exceeds $sessionInputLimit characters" }
                     runtime(principal, command).input(text)
                 }
+                OpsSessionActionDto.SELECT_MODEL -> runtime(principal, command)
+                    .selectModel(command.model, command.requestId)
                 OpsSessionActionDto.INTERRUPT -> runtime(principal, command).interrupt()
                 OpsSessionActionDto.STOP -> runtime(principal, command).stop()
                 OpsSessionActionDto.PACING_PROFILE -> emit(
@@ -556,6 +579,7 @@ internal data class OpsAgentLaunch(
 
 internal interface OpsAgentProcess {
     suspend fun input(text: String)
+    suspend fun selectModel(model: String): Unit = error("No live Arcana model selection is available")
     suspend fun interrupt()
     suspend fun stop()
 }
@@ -639,20 +663,29 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
             request.initialInput.takeIf(String::isNotBlank)?.let { addAll(listOf("--query", it)) }
         }
         val eventToken = UUID.randomUUID().toString().replace("-", "")
-        val process = ProcessBuilder(args)
-            .directory(home)
-            .apply {
-                environment()["PYTHONUNBUFFERED"] = "1"
-                environment()["ARCANA_EVENT_TOKEN"] = eventToken
-                request.runtimeId?.let { environment()["ARCANA_RUNTIME_ID"] = it }
-            }
-            .start()
+        val modelFile = model?.let { Files.createTempDirectory("arcana-model-").resolve("model") }
+        val process = try {
+            ProcessBuilder(args)
+                .directory(home)
+                .apply {
+                    environment()["PYTHONUNBUFFERED"] = "1"
+                    environment()["ARCANA_EVENT_TOKEN"] = eventToken
+                    request.runtimeId?.let { environment()["ARCANA_RUNTIME_ID"] = it }
+                    modelFile?.let { environment()[modelFileEnv] = it.toString() }
+                }
+                .start()
+        } catch (error: Exception) {
+            modelFile?.let { runCatching { Files.deleteIfExists(it.parent) } }
+            throw error
+        }
         val writer = BufferedWriter(OutputStreamWriter(process.outputStream, StandardCharsets.UTF_8))
         val stopped = AtomicBoolean()
+        val stream = StreamProcess(process, writer, stopped, lifecycle, modelFile)
         val stdout = scope.launch { readCharacters(process.inputStream) { output(OpsSessionChannelDto.STDOUT, it) } }
         val stderr = scope.launch { readArcanaStderr(process.errorStream, eventToken, output, structured) }
         scope.launch {
             val exit = withContext(Dispatchers.IO) { process.waitFor() }
+            stream.closeModelFile()
             joinAll(stdout, stderr)
             lifecycle(
                 if (stopped.get()) OpsSessionStateDto.STOPPED else if (exit == 0) OpsSessionStateDto.EXITED else OpsSessionStateDto.FAILED,
@@ -662,7 +695,7 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
             )
         }
         lifecycle(OpsSessionStateDto.RUNNING, request.resumeSessionId, "Arcana process attached", null)
-        StreamProcess(process, writer, stopped, lifecycle)
+        stream
     }
 }
 
@@ -671,6 +704,7 @@ private class StreamProcess(
     private val writer: BufferedWriter,
     private val stopped: AtomicBoolean,
     private val lifecycle: suspend (OpsSessionStateDto, String?, String?, Int?) -> Unit,
+    private val modelFile: Path?,
 ) : OpsAgentProcess {
     private val writeLock = Mutex()
 
@@ -683,6 +717,25 @@ private class StreamProcess(
             writer.newLine()
             writer.flush()
         }
+    }
+
+    override suspend fun selectModel(model: String) = writeLock.withLock {
+        val file = modelFile ?: error("No live Arcana model selection is available")
+        check(process.isAlive) { "The Arcana process has exited" }
+        withContext(Dispatchers.IO) {
+            val pending = Files.createTempFile(file.parent, "selection-", ".tmp")
+            try {
+                Files.writeString(pending, model)
+                Files.move(pending, file, ATOMIC_MOVE, REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(pending)
+            }
+        }
+        Unit
+    }
+
+    suspend fun closeModelFile() = writeLock.withLock {
+        modelFile?.let { runCatching { Files.deleteIfExists(it); Files.deleteIfExists(it.parent) } }
     }
 
     override suspend fun interrupt() {

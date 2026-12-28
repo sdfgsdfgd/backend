@@ -312,7 +312,7 @@ private val OpsSessionEventDto.xAffectsRuntimeView get() = when {
     xReplayGap || kind == OpsSessionEventKindDto.LIFECYCLE || kind == OpsSessionEventKindDto.ERROR ||
         channel == OpsSessionChannelDto.STDIN -> true
     else -> when (structured?.type) {
-        "session_state", "input_request", "input_resolved", "input_timeout" -> true
+        "session_state", "input_request", "input_resolved", "input_timeout", "model" -> true
         else -> false
     }
 }
@@ -415,6 +415,7 @@ private fun OpsSessionSummaryDto.withEvent(event: OpsSessionEventDto): OpsSessio
 
 private data class XRuntimeView(
     val sessionState: JsonObject? = null,
+    val nextModel: ArcanaModelOption? = null,
     val pendingInput: XInputRequestUi? = null,
     val runtimeState: OpsSessionStateDto? = null,
     val replayGap: OpsSessionEventDto? = null,
@@ -446,6 +447,7 @@ private fun List<OpsSessionEventDto>.xRuntimeView(runtimeId: String?): XRuntimeV
     }
     return XRuntimeView(
         sessionState = sessionStateEvent?.structured?.payload,
+        nextModel = ArcanaModelOption.fromWire(runtimeEvents.lastOrNull { it.model != null }?.model),
         pendingInput = runtimeEvents.lastOrNull { it.structured?.type == "input_request" }
             ?.takeIf { (it.sequence ?: 0) > inputBoundary }
             ?.let { event ->
@@ -576,7 +578,11 @@ internal fun ArcanaSessionsTab(
     val currentSelectedRepo by rememberUpdatedState(selectedRepo)
     val runtimeView = rememberXRuntimeView(sessionLedger, runtimeId)
     val sessionState = runtimeView.sessionState
-    val runtimeModel = if (phase == XPhase.SESSION) ArcanaModelOption.fromWire(sessionState?.field("model")) else null
+    val runtimeModel = if (phase == XPhase.SESSION) {
+        runtimeView.nextModel ?: ArcanaModelOption.fromWire(sessionState?.field("model"))
+    } else null
+    var modelChangeRequestId by remember { mutableStateOf<String?>(null) }
+    var modelChangeError by remember { mutableStateOf<Pair<String, String>?>(null) }
     val pendingInput = runtimeView.pendingInput
     var recoverySubmitted by remember(runtimeId, pendingInput?.sequence) { mutableStateOf(false) }
     val awaitingAcceptance = sessionState?.field("status") == "awaiting_acceptance" && pendingInput?.kind == "objective_acceptance"
@@ -586,6 +592,7 @@ internal fun ArcanaSessionsTab(
         runtimeState in setOf(OpsSessionStateDto.INTERRUPTED, OpsSessionStateDto.FAILED, OpsSessionStateDto.STOPPED)
     val activeSessions = globalSessions.filter { it.runtimeId != null && it.state?.isActiveRuntime == true }
     val connected = socketState.status == OpsSocketStatus.CONNECTED
+    val liveModelTransport = runtimeView.nextModel?.family?.transport?.takeIf { connected && live }
     val composerNotice = when {
         !connected -> XSyncUiState(
             if (socketState.status == OpsSocketStatus.DISCONNECTED) XSyncStage.ERROR else XSyncStage.INITIALIZING,
@@ -689,6 +696,21 @@ internal fun ArcanaSessionsTab(
     }
 
     fun updateArcana(value: XArcanaLaunch) {
+        if (phase == XPhase.SESSION) {
+            val runtime = runtimeId ?: return
+            if (value.model.family.transport != liveModelTransport) return
+            val requestId = "select-model-${Clock.System.now().toEpochMilliseconds()}"
+            modelChangeRequestId = requestId
+            modelChangeError = if (sendSessionCommand(OpsSessionCommandDto(
+                requestId = requestId,
+                action = OpsSessionActionDto.SELECT_MODEL,
+                runtimeId = runtime,
+                sessionId = activeSessionId,
+                agent = OpsAgentDto.ARCANA,
+                model = value.model.wire,
+            ))) null else runtime to "Model change could not be sent."
+            return
+        }
         arcana = value
         writeDashboardPref("ops.x.arcana.model", value.model.wire)
         writeDashboardPref("ops.x.arcana.noPace", value.noPace.toString())
@@ -918,6 +940,9 @@ internal fun ArcanaSessionsTab(
 
     LaunchedEffect(sessionLedger) {
         fun applySessionEvent(event: OpsSessionEventDto) {
+            if (event.kind == OpsSessionEventKindDto.ERROR && event.requestId?.let { it == modelChangeRequestId } == true) {
+                event.runtimeId?.let { modelChangeError = it to (event.text ?: "Model change failed.") }
+            }
             if (event.kind == OpsSessionEventKindDto.SESSIONS && event.requestId == globalSessionRequestId) {
                 globalSessions = event.sessions
             }
@@ -1269,6 +1294,8 @@ internal fun ArcanaSessionsTab(
                     }
                 },
                 arcana = runtimeModel?.let { arcana.copy(model = it) } ?: arcana,
+                liveModelTransport = liveModelTransport,
+                modelChangeError = modelChangeError?.takeIf { it.first == runtimeId }?.second,
                 pacingProfile = pacingProfile,
                 onArcanaChanged = ::updateArcana,
                 runtimeState = runtimeState,
@@ -1432,6 +1459,8 @@ private fun XSessionTopBar(
     selectedAgent: XAgent,
     onAgentSelected: (XAgent) -> Unit,
     arcana: XArcanaLaunch,
+    liveModelTransport: ArcanaTransport?,
+    modelChangeError: String?,
     pacingProfile: OpsPacingProfileDto?,
     onArcanaChanged: (XArcanaLaunch) -> Unit,
     runtimeState: OpsSessionStateDto?,
@@ -1465,7 +1494,8 @@ private fun XSessionTopBar(
         XAgentToggle(selectedAgent, phase != XPhase.SESSION, onAgentSelected)
         if (selectedAgent == XAgent.ARCANA) {
             Box(Modifier.width(1.dp).height(26.dp).background(Color.White.copy(alpha = 0.16f)))
-            XArcanaRecipe(arcana, pacingProfile, phase != XPhase.SESSION, onArcanaChanged)
+            XArcanaRecipe(arcana, pacingProfile, phase != XPhase.SESSION || liveModelTransport != null,
+                liveModelTransport, modelChangeError, onArcanaChanged)
         }
         Spacer(Modifier.weight(1f))
         if (phase != XPhase.REPOSITORIES) {
@@ -1507,6 +1537,8 @@ private fun XArcanaRecipe(
     settings: XArcanaLaunch,
     profile: OpsPacingProfileDto?,
     enabled: Boolean,
+    liveModelTransport: ArcanaTransport?,
+    modelChangeError: String?,
     onSettingsChanged: (XArcanaLaunch) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1549,7 +1581,8 @@ private fun XArcanaRecipe(
                     color = Color(0xFFF0D486), fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                Text(settings.mode.label, color = muted, fontSize = 8.sp, lineHeight = 10.sp, maxLines = 1)
+                val subtitle = if (liveModelTransport != null) "${settings.mode.label} · Next request" else settings.mode.label
+                Text(subtitle, color = muted, fontSize = 8.sp, lineHeight = 10.sp, maxLines = 1)
             }
             Text("⌄", color = Color(0xFFDCE8EF).copy(alpha = 0.88f), fontSize = 13.sp)
         }
@@ -1558,7 +1591,10 @@ private fun XArcanaRecipe(
             onDismissRequest = { expanded = false },
             modifier = Modifier.width(268.dp).background(Color(0xFF0A0710)),
         ) {
-            ArcanaTransport.entries.forEach { transport ->
+            modelChangeError?.takeIf { liveModelTransport != null }?.let { error ->
+                Text(error, color = Color(0xFFFF8192), fontSize = 10.sp, modifier = Modifier.padding(12.dp))
+            }
+            ArcanaTransport.entries.filter { liveModelTransport == null || it == liveModelTransport }.forEach { transport ->
                 key(transport) {
                     if (transport == ArcanaTransport.API) HorizontalDivider(color = Color(0xFF7541A8).copy(alpha = 0.42f))
                     Text(
@@ -1611,6 +1647,7 @@ private fun XArcanaRecipe(
                     }
                 }
             }
+            if (liveModelTransport != null) return@DropdownMenu
             HorizontalDivider(color = Color(0xFF7541A8).copy(alpha = 0.42f))
             if (provider != null) {
                 DropdownMenuItem(
