@@ -544,7 +544,11 @@ class OpsSessionsTest {
             assertEquals("item/commandExecution/requestApproval", gate.payload["method"]?.jsonPrimitive?.content)
 
             process.input("accept")
-            withTimeout(2_000) { while (output.none { it.contains("approval accepted") }) delay(10) }
+            withTimeout(2_000) {
+                while (output.none { it.contains("approval accepted") } ||
+                    lifecycles.lastOrNull() != OpsSessionStateDto.READY
+                ) delay(10)
+            }
 
             val reply = fake.messages.first { it["id"]?.jsonPrimitive?.content == "approval-1" }
             assertEquals("accept", reply["result"]?.jsonObject?.get("decision")?.jsonPrimitive?.content)
