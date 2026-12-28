@@ -174,7 +174,7 @@ import kotlin.math.roundToInt
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-internal data class XDestination(val track: Boolean = false, val ticketRun: OpsSessionSummaryDto? = null)
+internal data class XDestination(val trackedIds: Set<Long>? = null, val ticketRun: OpsSessionSummaryDto? = null)
 
 private enum class XPhase { REPOSITORIES, WORKSPACE, SESSION }
 // Reference identity keeps separate presses distinct even between composition frames.
@@ -511,7 +511,8 @@ internal fun ArcanaSessionsTab(
     var query by remember { mutableStateOf(TextFieldValue("")) }
     val voice = remember { XVoice() }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
-    var tracking by remember { mutableStateOf(false) }
+    var trackedIds by remember { mutableStateOf<Set<Long>?>(null) }
+    val tracking = trackedIds != null
     var adding by remember { mutableStateOf(false) }
     var pendingInputCommand by remember { mutableStateOf<OpsSessionCommandDto?>(null) }
     var inputSent by remember { mutableStateOf(false) }
@@ -595,12 +596,16 @@ internal fun ArcanaSessionsTab(
     var sessionMessage by remember { mutableStateOf("Select or create a session") }
     var detached by remember { mutableStateOf(false) }
     val discoveredGlobalRuntimes = remember { mutableSetOf<String>() }
-    val filtered = remember(phase, query.text, repositories) {
+    val filtered = remember(phase, query.text, repositories, trackedIds) {
         if (phase != XPhase.REPOSITORIES) repositories
-        else repositories.filter { repo -> query.text.isBlank() || query.text.isSubsequenceOf("${repo.name} ${repo.description} ${repo.language}") }
+        else repositories.filter { repo ->
+            (!tracking || repo.id > 0L && repo.id !in trackedIds.orEmpty()) &&
+                (query.text.isBlank() || query.text.isSubsequenceOf("${repo.name} ${repo.description} ${repo.language}"))
+        }
     }
     val composerMode = xComposerMode(query.text, voice.recordingNow)
-    val selectedRepo = if (selectedRepoId == GENERAL_REPOSITORY_ID)
+    val selectedRepo = if (tracking) filtered.firstOrNull { it.id == selectedRepoId }
+    else if (selectedRepoId == GENERAL_REPOSITORY_ID)
         XRepoPreview(GENERAL_REPOSITORY_ID, "General", "Fleet and repositories", "", 0, "")
     else repositories.firstOrNull { it.id == selectedRepoId }
     val currentSelectedRepo by rememberUpdatedState(selectedRepo)
@@ -1237,10 +1242,10 @@ internal fun ArcanaSessionsTab(
     LaunchedEffect(destination, connected, freshXSignal) {
         val target = destination ?: return@LaunchedEffect
         if (!connected) return@LaunchedEffect
-        tracking = target.track
+        trackedIds = target.trackedIds
         when {
             target.ticketRun != null -> resume(target.ticketRun)
-            !tracking -> openWorkspace(general = true)
+            target.trackedIds == null -> openWorkspace(general = true)
         }
         onDestinationOpened()
     }
@@ -1250,7 +1255,7 @@ internal fun ArcanaSessionsTab(
         adding = true
         mutateIssue(IssueMutationRequestDto("track", id.toString()), {
             adding = false
-            tracking = false
+            trackedIds = null
             onTracked(it)
         }, {
             adding = false
@@ -1282,7 +1287,7 @@ internal fun ArcanaSessionsTab(
     }
     LaunchedEffect(freshXSignal) {
         if (freshXSignal > handledFreshXSignal) {
-            tracking = false
+            trackedIds = null
             resetToRepositories()
             handledFreshXSignal = freshXSignal
         }
@@ -1438,14 +1443,16 @@ internal fun ArcanaSessionsTab(
             Column(Modifier.fillMaxSize()) {
             if (phase == XPhase.REPOSITORIES) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { tracking = false; openWorkspace(general = true) }, enabled = connected) {
+                    TextButton(onClick = { trackedIds = null; openWorkspace(general = true) }, enabled = connected) {
                         Text("General", color = cyan)
                     }
-                    TextButton(onClick = { openWorkspace() }, enabled = selectedRepo != null && connected) {
+                    if (!tracking || selectedRepo != null) TextButton(onClick = { openWorkspace() }, enabled = selectedRepo != null && connected) {
                         Text(if (tracking) "Add ${selectedRepo?.name.orEmpty()} to Issues" else "Open workspace", color = amber)
                     }
-                    if (tracking) TextButton(onClick = { tracking = false }) { Text("Cancel", color = muted) }
-                    Text(if (tracking) "Select a repository to track" else if (arcana.mode == OpsArcanaModeDto.GENERAL) "Saved conversations · Fleet context" else
+                    if (tracking) TextButton(onClick = { trackedIds = null }) { Text("Cancel", color = muted) }
+                    Text(if (tracking && filtered.isEmpty() && repositoryStatus.stage == XSyncStage.SYNCHRONIZED) {
+                        if (query.text.isBlank()) "No new repositories · Check your GitHub connection" else "No matching repositories"
+                    } else if (tracking) "Select a repository to track" else if (arcana.mode == OpsArcanaModeDto.GENERAL) "Saved conversations · Fleet context" else
                         "${if (arcana.auto) "Automatic" else "Manual"} · ${if (arcana.sandbox) "Sandbox" else "Direct edits"} · ${if (arcana.indexSync) "Sync indexes" else "Skip indexing"}",
                         fontSize = 11.sp, color = muted, maxLines = 1)
                 }

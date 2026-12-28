@@ -117,7 +117,7 @@ internal fun Issues(
                 ) {
                     MiniActionPill("General", cyan) { openX(XDestination()) }
                     Text("Fleet · repositories · recent conversations", Modifier.weight(1f), color = muted, fontSize = 12.sp)
-                    MiniActionPill("+ Add repo", amber) { openX(XDestination(track = true)) }
+                    MiniActionPill("+ Add repo", amber) { openX(XDestination(trackedIds = board.repos.mapNotNull { it.repositoryId }.toSet())) }
                 }
                 error?.let { Text(it, color = rose, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                 IssuePanels(

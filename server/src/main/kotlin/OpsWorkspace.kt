@@ -54,6 +54,7 @@ internal class OpsWorkspaceService(
     private val http: HttpClient,
     private val repositories: RepositoryManager = RepositoryManager(),
     private val localArcana: File = arcanaRepo,
+    private val primary: () -> Boolean = { false },
 ) : OpsWorkspaceCommandHandler {
     private data class WorkspaceRepository(
         val value: OpsRepositoryDto,
@@ -118,8 +119,7 @@ internal class OpsWorkspaceService(
             return
         }
         // The trusted local checkout is an admin capability, not a remote-authenticated repository.
-        val local = localArcana.takeIf { principal.viewer.canRunSessions() }?.let(::localRepository)
-        val repository = local?.takeIf { it.value.id == repositoryId }
+        val repository = localRepositories(principal).firstOrNull { it.value.id == repositoryId }
             ?: runCatching { repositories(principal).firstOrNull { it.value.id == repositoryId } }
                 .getOrElse { error ->
                     emit(command.event(OpsWorkspaceEventKindDto.SYNC, OpsWorkspaceEventStatusDto.ERROR, error.safeMessage(), repositoryId = repositoryId))
@@ -146,7 +146,7 @@ internal class OpsWorkspaceService(
             val localPath = repository.localPath?.canonicalFile
             if (localPath != null) {
                 require(localPath.isDirectory && localPath.resolve(".git").exists()) {
-                    "Local Arcana repository is missing at ${localPath.path}"
+                    "Local repository is missing at ${localPath.path}"
                 }
                 emit(command.syncing(value.id, workspaceId, 50, "Opening local checkout…"))
                 WorkspaceTracker.trackWorkspace(
@@ -213,16 +213,15 @@ internal class OpsWorkspaceService(
     }
 
     private suspend fun repositories(principal: OpsSocketPrincipal): List<WorkspaceRepository> {
-        // Admin identity contributes Arcana before the optional remote repository source.
-        val local = localArcana.takeIf { principal.viewer.canRunSessions() }?.let(::localRepository)
-        val token = principal.githubToken ?: return listOfNotNull(local).ifEmpty {
+        val local = localRepositories(principal)
+        val token = principal.githubToken ?: return local.ifEmpty {
             error("Reconnect GitHub to load repositories")
         }
         val now = System.currentTimeMillis()
         val cacheKey = repositoryCacheKey(principal.viewer.userId, token)
         val github = cache[cacheKey]?.takeIf { it.expiresAtMs > now }?.values
             ?: fetchRepositories(token).also { cache[cacheKey] = CachedRepositories(now + 60_000L, it) }
-        return listOfNotNull(local) + github
+        return (local + github).distinctBy { it.value.id }
     }
 
     private suspend fun fetchRepositories(token: String) = withContext(Dispatchers.IO) {
@@ -275,20 +274,30 @@ internal class OpsWorkspaceService(
         )
     }
 
-    private fun localRepository(path: File) = WorkspaceRepository(
-        value = OpsRepositoryDto(
-            id = LOCAL_ARCANA_REPOSITORY_ID,
-            name = "arcana",
-            owner = "local",
-            fullName = "local/arcana",
-            description = "Local codebase comprehension and session engine",
-            language = "Python",
-            updatedAt = Instant.ofEpochMilli(path.lastModified().coerceAtLeast(0L)).toString(),
-            defaultBranch = "main",
-            isPrivate = true,
-        ),
-        localPath = path,
-    )
+    // The primary's three working trees back both X and Issues. Other repositories still require GitHub.
+    private fun localRepositories(principal: OpsSocketPrincipal): List<WorkspaceRepository> {
+        if (!principal.viewer.canRunSessions()) return emptyList()
+        val includeCore = primary()
+        return IssueRepository.core.filter { it.id == "arcana" || includeCore }
+            .sortedByDescending { it.id == "arcana" }
+            .map { repo ->
+                val path = if (repo.id == "arcana") localArcana else repo.root
+                WorkspaceRepository(
+                    value = OpsRepositoryDto(
+                        id = repo.repositoryId, name = repo.name, owner = "local", fullName = "local/${repo.name}",
+                        description = when (repo.id) {
+                            "arcana" -> "Local codebase comprehension and session engine"
+                            "backend" -> "Primary backend and dashboard checkout"
+                            else -> "Primary browser automation checkout"
+                        },
+                        language = if (repo.id == "backend") "Kotlin" else "Python",
+                        updatedAt = Instant.ofEpochMilli(path.lastModified().coerceAtLeast(0L)).toString(),
+                        defaultBranch = "main", isPrivate = true,
+                    ),
+                    localPath = path,
+                )
+            }
+    }
 }
 
 private fun OpsWorkspaceCommandDto.event(
@@ -318,6 +327,6 @@ private fun Throwable.safeMessage() = when {
     message?.contains("size limit", ignoreCase = true) == true -> "Repository exceeds the 10 GB workspace limit"
     message?.startsWith("GitHub repository lookup failed") == true -> message!!
     message?.startsWith("Reconnect GitHub") == true -> message!!
-    message?.startsWith("Local Arcana repository") == true -> message!!
+    message?.startsWith("Local repository") == true -> message!!
     else -> "Repository synchronization failed"
 }

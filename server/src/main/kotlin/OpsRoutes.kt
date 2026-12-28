@@ -230,7 +230,7 @@ internal fun Route.opsRoutes(
         socketHub.clientCount,
     ))
 
-    socketHub.configure(::summary, workspaceCommands ?: OpsWorkspaceService(http))
+    socketHub.configure(::summary, workspaceCommands ?: OpsWorkspaceService(http, primary = ::ownsFleet))
     if (!localPreview && opsSocketHub != null) socketHub.startIssueDispatch()
     opsGithubAuthRoutes(http, ::allowed)
 

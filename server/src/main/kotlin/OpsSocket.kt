@@ -25,7 +25,6 @@ import net.sdfgsdfg.data.model.OpsArcanaModeDto
 import net.sdfgsdfg.data.model.OpsSessionEventKindDto
 import net.sdfgsdfg.data.model.OpsViewerDto
 import net.sdfgsdfg.data.model.TODO_MODEL
-import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
@@ -175,8 +174,6 @@ internal class OpsSocketHub(
 
     private val ticketLock = Mutex()
     private val activeTickets = ConcurrentHashMap<String, TicketRun>()
-
-    private fun ownsFleet() = File("/run/backend-fleet/primary").isFile
 
     fun startIssueDispatch() {
         scope.launch(Dispatchers.IO) {

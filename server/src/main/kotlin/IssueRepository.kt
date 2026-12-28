@@ -9,6 +9,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import net.sdfgsdfg.data.model.IssueBoardDto
 
+internal fun ownsFleet() = File("/run/backend-fleet/primary").isFile
+
 /** One registry for the Issues board, workspace launch and Arcana's canonical issue writer. */
 @Serializable
 internal data class IssueRepository(
@@ -38,13 +40,13 @@ internal data class IssueRepository(
     companion object {
         private val format = Json { encodeDefaults = true }
         private val file get() = File(System.getProperty("user.home"), ".local/share/arcana/boards.json")
-        private val defaults = listOf(
+        val core = listOf(
             IssueRepository("backend", "backend", 939223072),
             IssueRepository("server_py", "server_py", 969547284),
             IssueRepository("arcana", "arcana", LOCAL_ARCANA_REPOSITORY_ID),
         )
 
-        fun all(): List<IssueRepository> = if (file.isFile) Json.decodeFromString(file.readText()) else defaults
+        fun all(): List<IssueRepository> = if (file.isFile) Json.decodeFromString(file.readText()) else core
 
         @Synchronized
         fun configure(repoId: String, viewer: String, enabled: Boolean? = null) {
@@ -52,8 +54,9 @@ internal data class IssueRepository(
             if (enabled == null) {
                 val selected = requireNotNull(WorkspaceTracker.getCurrentWorkspace(viewer)) { "Open a repository first" }
                 val id = requireNotNull(selected.repositoryId)
-                require(id > 0 && repoId == id.toString() && selected.explicitPath == null)
+                require(id > 0 && repoId == id.toString())
                 if (current.any { it.repositoryId == id }) return
+                require(selected.explicitPath == null)
                 val dir = File(selected.getPath())
                 require(dir.resolve(".git").isDirectory && !Files.isSymbolicLink(dir.toPath()) &&
                     !Files.isSymbolicLink(dir.resolve(".arcana").toPath()))
