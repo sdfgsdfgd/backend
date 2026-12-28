@@ -53,7 +53,8 @@ internal fun voicePassages(text: String): List<String> {
     val result = mutableListOf<String>()
     var remaining = text.trim()
     while (remaining.isNotEmpty()) {
-        val prefix = remaining.take(VOICE_PASSAGE_BYTES).encodeToByteArray()
+        // Include the low surrogate when a non-BMP character straddles the last UTF-16 slot.
+        val prefix = remaining.take(VOICE_PASSAGE_BYTES + 1).encodeToByteArray()
         var end = minOf(prefix.size, VOICE_PASSAGE_BYTES)
         while (end < prefix.size && prefix[end].toInt() and 0xc0 == 0x80) end--
         val full = prefix.decodeToString(0, end)
