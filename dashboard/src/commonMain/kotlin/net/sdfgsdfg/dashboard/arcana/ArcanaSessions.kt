@@ -215,7 +215,7 @@ private val OpsArcanaModeDto.label get() = when (this) {
 private val OpsArcanaModeDto.detail get() = when (this) {
     OpsArcanaModeDto.WORKSPACE -> "repository comprehension"
     OpsArcanaModeDto.ISSUES -> "repository + issue commands"
-    OpsArcanaModeDto.GENERAL -> "isolated non-repository chat"
+    OpsArcanaModeDto.GENERAL -> "fleet context and saved conversations"
 }
 
 private data class XRepoPreview(
@@ -1431,7 +1431,7 @@ internal fun ArcanaSessionsTab(
                         Text(if (tracking) "Add ${selectedRepo?.name.orEmpty()} to Issues" else "Open workspace", color = amber)
                     }
                     if (tracking) TextButton(onClick = { tracking = false }) { Text("Cancel", color = muted) }
-                    Text(if (tracking) "Select a repository to track" else
+                    Text(if (tracking) "Select a repository to track" else if (arcana.mode == OpsArcanaModeDto.GENERAL) "Saved conversations · Fleet context" else
                         "${if (arcana.auto) "Automatic" else "Manual"} · ${if (arcana.sandbox) "Sandbox" else "Direct edits"} · ${if (arcana.indexSync) "Sync indexes" else "Skip indexing"}",
                         fontSize = 11.sp, color = muted, maxLines = 1)
                 }
@@ -1840,7 +1840,7 @@ private fun XArcanaRecipe(
                     Column {
                         Text("◆  Sandbox ${if (settings.mode == OpsArcanaModeDto.GENERAL) "not applicable" else if (settings.sandbox) "on" else "off"}", color = Color(0xFFD9C986), fontSize = 11.sp)
                         Text(when {
-                            settings.mode == OpsArcanaModeDto.GENERAL -> "general chat uses a temporary folder"
+                            settings.mode == OpsArcanaModeDto.GENERAL -> "General saves conversations separately from repos"
                             settings.sandbox -> "work on a copy · apply changes back"
                             else -> "edit the selected repository directly"
                         }, color = muted, fontSize = 8.sp)
