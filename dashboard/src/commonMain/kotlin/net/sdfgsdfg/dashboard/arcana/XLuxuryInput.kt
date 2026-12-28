@@ -82,6 +82,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
@@ -127,7 +128,10 @@ internal fun XLuxuryInput(
 ) {
     BoxWithConstraints(modifier.graphicsLayer { clip = false }) {
         val density = LocalDensity.current
-        val bleed = 36.dp
+        val bleed = minOf(36.dp, maxWidth * 0.08f)
+        val fluidAction = actionLabel == null || mode == XComposerMode.AUDIO
+        val splitOffset = if (fluidAction) 0.dp else 8.dp
+        val merging = fluidAction && mode == XComposerMode.IDLE
         val textStyle = remember {
             TextStyle(
                 color = Color(0xCC8A6534),
@@ -148,15 +152,18 @@ internal fun XLuxuryInput(
             spring(stiffness = Spring.StiffnessLow, dampingRatio = 0.7f),
             label = "x-action-width",
         )
-        val maxIslandWidth = minOf(maxWidth * 0.9f, maxWidth - targetActionWidth - bleed * 2).coerceAtLeast(220.dp)
+        val maxIslandWidth = minOf(maxWidth * 0.9f, maxWidth - targetActionWidth - splitOffset - bleed * 2)
+            .coerceAtLeast(0.dp)
+        val minIslandWidth = minOf(220.dp, maxIslandWidth)
         val maxIslandHeight = (maxHeight - bleed * 2).coerceAtLeast(48.dp)
         val maxHorizontalTextInset = maxOf(24.dp, maxIslandWidth * 0.05f)
-        val measureCap = (maxIslandWidth - maxHorizontalTextInset * 2).coerceAtLeast(120.dp)
+        val measureCap = (maxIslandWidth - maxHorizontalTextInset * 2).coerceAtLeast(1.dp)
         val textMeasurer = rememberTextMeasurer()
-        val measured = remember(value.text, textStyle, measureCap, density) {
+        val measured = remember(value.text, placeholder, textStyle, measureCap, density) {
             textMeasurer.measure(
-                text = AnnotatedString(value.text),
+                text = AnnotatedString(value.text.ifEmpty { placeholder }),
                 style = textStyle,
+                maxLines = if (value.text.isEmpty()) 1 else Int.MAX_VALUE,
                 constraints = Constraints(maxWidth = with(density) { measureCap.roundToPx() }),
             )
         }
@@ -164,7 +171,7 @@ internal fun XLuxuryInput(
             DpSize(measured.size.width.toDp(), measured.size.height.toDp())
         }
         val targetSize = DpSize(
-            width = maxOf(measuredSize.width + 96.dp, measuredSize.width / 0.9f).coerceIn(220.dp, maxIslandWidth),
+            width = maxOf(measuredSize.width + 96.dp, measuredSize.width / 0.9f).coerceIn(minIslandWidth, maxIslandWidth),
             height = maxOf(measuredSize.height + 30.dp, measuredSize.height / 0.9f).coerceIn(48.dp, maxIslandHeight),
         )
         val islandSizeConverter = remember {
@@ -192,7 +199,6 @@ internal fun XLuxuryInput(
         )
 
         val bubbleSize = DpSize(actionWidth, 48.dp)
-        val splitOffset = 0.dp
         val groupHeight = maxOf(islandSize.height, bubbleSize.height)
         val shellSize = DpSize(
             islandSize.width + bubbleSize.width + splitOffset + bleed * 2,
@@ -204,8 +210,6 @@ internal fun XLuxuryInput(
             .offset(bleed, islandY)
             .size(islandSize)
         val liquidMotion = rememberXLiquidMotion(mode)
-        val fluidAction = actionLabel == null || mode == XComposerMode.AUDIO
-        val merging = mode == XComposerMode.IDLE
         XLiquidSoundEffect(separated = fluidAction && !merging)
         val liquidDeformation = remember(liquidMotion, fluidAction, merging) {
             derivedStateOf {
@@ -225,7 +229,7 @@ internal fun XLuxuryInput(
                         bodyWidth = islandSize.width.roundToPx().toFloat(),
                         actionWidth = bubbleSize.width.roundToPx().toFloat(),
                         splitGap = splitOffset.roundToPx().toFloat(),
-                        separation = liquidMotion.travel.value,
+                        separation = if (fluidAction) liquidMotion.travel.value else 1f,
                     ).roundToInt(),
                     y = bubbleY.roundToPx(),
                 )
@@ -512,6 +516,7 @@ private fun XLuxuryCaretField(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 16.sp,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Box(

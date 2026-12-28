@@ -1546,10 +1546,10 @@ private fun XArcanaRecipe(
             Column(Modifier.weight(1f)) {
                 Text(
                     "${settings.model.family.transport} · ${settings.model.label}",
-                    color = Color(0xFFF0D486), fontSize = 10.5.sp, fontWeight = FontWeight.Bold,
+                    color = Color(0xFFF0D486), fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                Text(settings.mode.label, color = muted, fontSize = 8.sp, maxLines = 1)
+                Text(settings.mode.label, color = muted, fontSize = 8.sp, lineHeight = 10.sp, maxLines = 1)
             }
             Text("⌄", color = Color(0xFFDCE8EF).copy(alpha = 0.88f), fontSize = 13.sp)
         }
@@ -2179,9 +2179,10 @@ private fun XRightStage(
         val heading = measurables[0].measure(loose)
         val inputMaxHeight = if (choosing) (height - heading.height).coerceAtLeast(0) else height
         val input = measurables[2].measure(loose.copy(maxHeight = inputMaxHeight))
-        // Measure the single, persistent composer first: its animated height owns the history boundary.
+        // Keep the composer between the heading and history, or below the live transcript.
         val bodyTop = if (choosing) (heading.height + input.height).coerceAtMost(height) else 0
-        val body = measurables[1].measure(Constraints.fixed(width, height - bodyTop))
+        val bodyBottom = if (phase == XPhase.SESSION) height - input.height else height
+        val body = measurables[1].measure(Constraints.fixed(width, (bodyBottom - bodyTop).coerceAtLeast(0)))
         layout(width, height) {
             heading.placeRelative(0, 0)
             body.placeRelative(0, bodyTop)

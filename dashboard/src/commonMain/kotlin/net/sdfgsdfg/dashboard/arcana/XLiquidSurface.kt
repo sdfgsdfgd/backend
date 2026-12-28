@@ -192,7 +192,7 @@ internal fun XLiquidSurface(
         val massScale = actionMassScale.coerceIn(0.5f, 1f)
         val massHeightPx = actionHeightPx * massScale
         val massWidthPx = if (massScale < 0.999f) massHeightPx else actionWidthPx
-        val progress = motion.travel.value
+        val progress = if (fluidAction) motion.travel.value else 1f
         val shape = deformation.value
         val profileExponent = xLiquidProfileExponent(
             aspect = massWidthPx / massHeightPx,
