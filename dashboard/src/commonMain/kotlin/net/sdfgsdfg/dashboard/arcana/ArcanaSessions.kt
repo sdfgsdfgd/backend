@@ -629,6 +629,11 @@ internal fun ArcanaSessionsTab(
     val live = runtimeState?.isActiveRuntime == true && sessionState?.field("status") != "concluded"
     val canResume = !live && runtimeView.resumable && activeSessionId != null &&
         runtimeState in setOf(OpsSessionStateDto.INTERRUPTED, OpsSessionStateDto.FAILED, OpsSessionStateDto.STOPPED)
+    // The live model is acknowledged by the server. Once interrupted, the next
+    // launch is editable again, including a switch between API and RPC.
+    LaunchedEffect(runtimeId, runtimeModel) {
+        if (runtimeModel != null && !runtimeView.ticket) arcana = arcana.copy(model = runtimeModel)
+    }
     val activeSessions = globalSessions.filter { it.runtimeId != null && it.state?.isActiveRuntime == true }
     val connected = socketState.status == OpsSocketStatus.CONNECTED
     val liveModelTransport = runtimeView.nextModel?.family?.transport?.takeIf { connected && live && !runtimeView.ticket }
@@ -738,7 +743,7 @@ internal fun ArcanaSessionsTab(
     }
 
     fun updateArcana(value: XArcanaLaunch) {
-        if (phase == XPhase.SESSION) {
+        if (phase == XPhase.SESSION && !canResume) {
             val runtime = runtimeId ?: return
             if (value.model.family.transport != liveModelTransport) return
             val requestId = "select-model-${Clock.System.now().toEpochMilliseconds()}"
@@ -786,7 +791,7 @@ internal fun ArcanaSessionsTab(
         spacePress = null
     }
 
-    fun resume(summary: OpsSessionSummaryDto) {
+    fun resume(summary: OpsSessionSummaryDto, continuation: String? = null) {
         if (pendingStart != null) { startRetry++; return }
         composerError = null
         arcanaSubmitting = false
@@ -801,6 +806,13 @@ internal fun ArcanaSessionsTab(
         nativeSessionCursor = summary.sessionId.takeUnless { it == summary.runtimeId }
         writeDashboardPref(X_NATIVE_SESSION_PREF, nativeSessionCursor)
         val targetScope = (summary.repositoryId ?: selectedRepoId)?.let { it to targetAgent }
+        if (targetAgent == XAgent.ARCANA) {
+            arcana = arcana.copy(mode = when {
+                targetScope?.first == GENERAL_REPOSITORY_ID -> OpsArcanaModeDto.GENERAL
+                arcana.mode == OpsArcanaModeDto.GENERAL -> OpsArcanaModeDto.WORKSPACE
+                else -> arcana.mode
+            })
+        }
         if (sessionScope != targetScope) {
             sessions = emptyList()
             sessionScope = null
@@ -843,6 +855,7 @@ internal fun ArcanaSessionsTab(
         pendingStart = OpsSessionCommandDto(
             requestId = requestId,
             action = OpsSessionActionDto.RESUME_SESSION,
+            text = continuation?.takeIf { summary.agent == OpsAgentDto.ARCANA && it.isNotBlank() },
             workspaceId = workspaceId,
             agent = summary.agent,
             sessionId = summary.sessionId,
@@ -1215,7 +1228,7 @@ internal fun ArcanaSessionsTab(
                     resume(OpsSessionSummaryDto(
                         sessionId = id, agent = selectedAgent.wire, title = selectedRepo?.name ?: "session",
                         updatedAtMs = Clock.System.now().toEpochMilliseconds(), repositoryId = selectedRepoId,
-                    ))
+                    ), continuation = query.text)
                     return
                 }
                 if (choice != null && (recoverySubmitted || inputUi.choices.none { it.value == choice })) return
@@ -1424,7 +1437,8 @@ internal fun ArcanaSessionsTab(
                         selectedSessionKey = null
                     }
                 },
-                arcana = runtimeModel?.let { arcana.copy(model = it) } ?: arcana,
+                arcana = arcana,
+                canResume = canResume && !runtimeView.ticket,
                 liveModelTransport = liveModelTransport,
                 modelChangeError = modelChangeError?.takeIf { it.first == runtimeId }?.second,
                 pacingProfile = pacingProfile,
@@ -1609,6 +1623,7 @@ private fun XSessionTopBar(
     selectedAgent: XAgent,
     onAgentSelected: (XAgent) -> Unit,
     arcana: XArcanaLaunch,
+    canResume: Boolean,
     liveModelTransport: ArcanaTransport?,
     modelChangeError: String?,
     pacingProfile: OpsPacingProfileDto?,
@@ -1644,8 +1659,8 @@ private fun XSessionTopBar(
         XAgentToggle(selectedAgent, phase != XPhase.SESSION, onAgentSelected)
         if (selectedAgent == XAgent.ARCANA) {
             Box(Modifier.width(1.dp).height(26.dp).background(Color.White.copy(alpha = 0.16f)))
-            XArcanaRecipe(arcana, models, pacingProfile, phase != XPhase.SESSION || liveModelTransport != null,
-                liveModelTransport, modelChangeError, onArcanaChanged)
+            XArcanaRecipe(arcana, models, pacingProfile, phase != XPhase.SESSION || liveModelTransport != null || canResume,
+                phase == XPhase.SESSION && canResume, liveModelTransport, modelChangeError, onArcanaChanged)
         }
         Spacer(Modifier.weight(1f))
         if (phase != XPhase.REPOSITORIES) {
@@ -1688,6 +1703,7 @@ private fun XArcanaRecipe(
     models: Map<ArcanaModelFamily, List<ArcanaModelOption>>,
     profile: OpsPacingProfileDto?,
     enabled: Boolean,
+    resuming: Boolean,
     liveModelTransport: ArcanaTransport?,
     modelChangeError: String?,
     onSettingsChanged: (XArcanaLaunch) -> Unit,
@@ -1735,6 +1751,7 @@ private fun XArcanaRecipe(
                 )
                 val subtitle = when {
                     !available -> "Unavailable · choose another model"
+                    resuming -> "${settings.mode.label} · Resume"
                     liveModelTransport != null -> "${settings.mode.label} · Next request"
                     else -> settings.mode.label
                 }
@@ -1806,7 +1823,7 @@ private fun XArcanaRecipe(
                     }
                 }
             }
-            if (liveModelTransport != null) return@DropdownMenu
+            if (liveModelTransport != null || resuming) return@DropdownMenu
             HorizontalDivider(color = Color(0xFF7541A8).copy(alpha = 0.42f))
             if (provider != null) {
                 DropdownMenuItem(
