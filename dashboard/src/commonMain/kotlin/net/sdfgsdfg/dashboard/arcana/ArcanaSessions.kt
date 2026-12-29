@@ -146,8 +146,10 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import net.sdfgsdfg.data.model.OpsStatusDto
 import net.sdfgsdfg.data.model.ArcanaModelFamily
 import net.sdfgsdfg.data.model.ArcanaModelOption
+import net.sdfgsdfg.data.model.SelfTestCaseSummaryDto
 import net.sdfgsdfg.data.model.ArcanaTransport
 import net.sdfgsdfg.data.model.OPS_CAPABILITY_SESSIONS_RUN
 import net.sdfgsdfg.data.model.OpsAgentDto
@@ -493,6 +495,7 @@ private fun rememberXRuntimeView(ledger: XSessionLedger, runtimeId: String?): XR
 internal fun ArcanaSessionsTab(
     windowKeys: DashboardWindowKeyRouter,
     freshXSignal: Int,
+    modelChecks: List<SelfTestCaseSummaryDto> = emptyList(),
     destination: XDestination? = null,
     onDestinationOpened: () -> Unit = {},
     onTracked: (OpsIssuePatchDto) -> Unit = {},
@@ -506,6 +509,9 @@ internal fun ArcanaSessionsTab(
     header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val models = remember(modelChecks) {
+        ArcanaModelOption.available(modelChecks.filter { it.status == OpsStatusDto.OK }.map { it.name })
+    }
     var phase by remember { mutableStateOf(XPhase.REPOSITORIES) }
     var handledFreshXSignal by remember { mutableStateOf(freshXSignal) }
     var query by remember { mutableStateOf(TextFieldValue("")) }
@@ -747,6 +753,7 @@ internal fun ArcanaSessionsTab(
             ))) null else runtime to "Model change could not be sent."
             return
         }
+        if (value.model != arcana.model) composerError = null
         arcana = value
         writeDashboardPref("ops.x.arcana.model", value.model.wire)
         writeDashboardPref("ops.x.arcana.noPace", value.noPace.toString())
@@ -959,6 +966,13 @@ internal fun ArcanaSessionsTab(
 
     LaunchedEffect(pendingStart, startRetry, socketState.status, workspaceStatus.stage, workspaceId) {
         val command = pendingStart?.copy(workspaceId = workspaceId) ?: return@LaunchedEffect
+        if (command.agent == OpsAgentDto.ARCANA && command.model != null &&
+            models.values.none { choices -> choices.any { it.wire == command.model } }) {
+            pendingStart = null
+            startRequestId = null
+            composerError = "That model is unavailable. Select a current option above. Your draft is kept."
+            return@LaunchedEffect
+        }
         if (!connected || workspaceStatus.stage != XSyncStage.SYNCHRONIZED) return@LaunchedEffect
         composerError = null
         when (deliver(command, onAttempt = { attempt ->
@@ -1393,6 +1407,7 @@ internal fun ArcanaSessionsTab(
     Column(modifier = modifier.fillMaxSize()) {
         header {
             XSessionTopBar(
+                models = models,
                 status = topStatus,
                 repositoryCount = repositories.size,
                 repo = selectedRepo?.takeIf { phase != XPhase.REPOSITORIES },
@@ -1586,6 +1601,7 @@ private fun XGlobalActiveRail(
 
 @Composable
 private fun XSessionTopBar(
+    models: Map<ArcanaModelFamily, List<ArcanaModelOption>>,
     status: XSyncUiState,
     repositoryCount: Int,
     repo: XRepoPreview?,
@@ -1628,7 +1644,7 @@ private fun XSessionTopBar(
         XAgentToggle(selectedAgent, phase != XPhase.SESSION, onAgentSelected)
         if (selectedAgent == XAgent.ARCANA) {
             Box(Modifier.width(1.dp).height(26.dp).background(Color.White.copy(alpha = 0.16f)))
-            XArcanaRecipe(arcana, pacingProfile, phase != XPhase.SESSION || liveModelTransport != null,
+            XArcanaRecipe(arcana, models, pacingProfile, phase != XPhase.SESSION || liveModelTransport != null,
                 liveModelTransport, modelChangeError, onArcanaChanged)
         }
         Spacer(Modifier.weight(1f))
@@ -1669,6 +1685,7 @@ private fun XHeaderStatus(label: String, tone: Color) {
 @Composable
 private fun XArcanaRecipe(
     settings: XArcanaLaunch,
+    models: Map<ArcanaModelFamily, List<ArcanaModelOption>>,
     profile: OpsPacingProfileDto?,
     enabled: Boolean,
     liveModelTransport: ArcanaTransport?,
@@ -1678,6 +1695,7 @@ private fun XArcanaRecipe(
     var expanded by remember { mutableStateOf(false) }
     var openFamily by remember { mutableStateOf<ArcanaModelFamily?>(null) }
     val shape = RoundedCornerShape(50)
+    val available = settings.model in models[settings.model.family].orEmpty()
     val provider = settings.model.pacingProvider
     val serverRange = profile?.ranges?.firstOrNull { it.provider == provider }
     val override = settings.paceOverride
@@ -1715,8 +1733,12 @@ private fun XArcanaRecipe(
                     color = Color(0xFFF0D486), fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                val subtitle = if (liveModelTransport != null) "${settings.mode.label} · Next request" else settings.mode.label
-                Text(subtitle, color = muted, fontSize = 8.sp, lineHeight = 10.sp, maxLines = 1)
+                val subtitle = when {
+                    !available -> "Unavailable · choose another model"
+                    liveModelTransport != null -> "${settings.mode.label} · Next request"
+                    else -> settings.mode.label
+                }
+                Text(subtitle, color = if (available) muted else Color(0xFFFFA79A), fontSize = 8.sp, lineHeight = 10.sp, maxLines = 1)
             }
             Text("⌄", color = Color(0xFFDCE8EF).copy(alpha = 0.88f), fontSize = 13.sp)
         }
@@ -1741,24 +1763,27 @@ private fun XArcanaRecipe(
                     if (transport == ArcanaTransport.API) Text(
                         "Thinking effort", color = muted, fontSize = 9.sp, modifier = Modifier.padding(start = 14.dp, top = 2.dp),
                     )
-                    ArcanaModelOption.byFamily.forEach { (family, choices) ->
+                    models.forEach { (family, choices) ->
                         if (family.transport == transport) key(family) {
-                            val selected = settings.model.family == family
+                            val selected = available && settings.model.family == family
                             val showEfforts = openFamily == family
                             DropdownMenuItem(
                                 text = {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         Text(family.label, color = if (selected) Color(0xFFE2C77E) else Color(0xFFC4B8CF), fontSize = 11.sp)
                                         Text(
-                                            if (selected) settings.model.effortLabel else if (showEfforts) "⌃" else "⌄",
+                                            if (selected) settings.model.effortLabel else choices.singleOrNull()?.effortLabel ?: if (showEfforts) "⌃" else "⌄",
                                             color = muted, fontSize = 9.sp,
                                         )
                                     }
                                 },
-                                onClick = { openFamily = if (showEfforts) null else family },
+                                onClick = {
+                                    if (choices.size == 1) onSettingsChanged(settings.copy(model = choices.single()))
+                                    else openFamily = if (showEfforts) null else family
+                                },
                                 modifier = Modifier.height(30.dp),
                             )
-                            if (showEfforts) FlowRow(
+                            if (showEfforts && choices.size > 1) FlowRow(
                                 Modifier.fillMaxWidth().selectableGroup().padding(start = 14.dp, end = 14.dp, bottom = 5.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalArrangement = Arrangement.spacedBy(3.dp),

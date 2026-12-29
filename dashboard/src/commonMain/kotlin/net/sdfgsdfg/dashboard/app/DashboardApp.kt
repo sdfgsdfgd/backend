@@ -351,6 +351,7 @@ fun DashboardApp(
                             ArcanaSessionsTab(
                                 windowKeys = keyRouter,
                                 freshXSignal = freshXSignal,
+                                modelChecks = ciSummary?.repos?.firstOrNull { it.id == "server_py" }?.selfTest?.cases.orEmpty(),
                                 destination = xDestination,
                                 onDestinationOpened = { xDestination = null },
                                 onTracked = { patch ->

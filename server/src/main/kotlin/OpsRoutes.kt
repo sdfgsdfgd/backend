@@ -793,7 +793,7 @@ private fun peerSnapshotBackoffMs(misses: Int) = when {
     else -> peerSnapshotFailBackoffMs
 }
 
-private fun latestServerPySelfTest(file: File = serverPySelfTestFile): SelfTestResultDto? = runCatching {
+internal fun latestServerPySelfTest(file: File = serverPySelfTestFile): SelfTestResultDto? = runCatching {
     file.takeIf { it.exists() }
         ?.readText()
         ?.let { opsJson.decodeFromString<SelfTestResultDto>(it).withZenStatus() }

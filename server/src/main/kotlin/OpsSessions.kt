@@ -66,6 +66,17 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.security.MessageDigest
 
+private fun availableModel(wire: String?): ArcanaModelOption {
+    val model = requireNotNull(ArcanaModelOption.fromWire(wire)) { "Unsupported Arcana model" }
+    if (model.apiEffort == null) {
+        val passed = latestServerPySelfTest()?.cases.orEmpty().filter { it.ok }.map { it.name }
+        require(model in ArcanaModelOption.available(passed)[model.family].orEmpty()) {
+            "${model.label} is unavailable on the current ChatGPT picker. Choose a verified model."
+        }
+    }
+    return model
+}
+
 private const val sessionReplayLimit = 4_000
 private const val sessionInputLimit = 100_000
 private const val terminalRuntimeReplayGraceMs = 15 * 60_000L
@@ -206,7 +217,7 @@ internal class OpsSessionService(
         suspend fun selectModel(model: String?, commandRequestId: String) = commandLock.withLock {
             val current = ArcanaModelOption.fromWire(nextModel)?.takeIf { state.isActiveRuntime }
                 ?: error("No live Arcana model selection is available")
-            val option = ArcanaModelOption.fromWire(model) ?: error("Unsupported Arcana model")
+            val option = availableModel(model)
             require(option.family.transport == current.family.transport) { "Select a model on the current transport" }
             target().selectModel(option.wire)
             record(OpsSessionEventKindDto.STRUCTURED, OpsSessionChannelDto.SYSTEM, null,
@@ -493,6 +504,7 @@ internal class OpsSessionService(
             WorkspaceTracker.WorkspaceInfo("issues", it.repo.name, command.workspaceId!!, it.repo.repositoryId,
                 it.directory.absolutePath) to OpsAgentDto.ARCANA
         } ?: workspace(principal, command)
+        if (agent == OpsAgentDto.ARCANA) command.model?.let(::availableModel)
         val general = agent == OpsAgentDto.ARCANA && (selected.repositoryId == GENERAL_REPOSITORY_ID ||
             command.arcanaMode == OpsArcanaModeDto.GENERAL)
         val workspace = if (general) generalWorkspace(principal.viewer.userId).apply { mkdirs() } else File(selected.getPath()).canonicalFile
