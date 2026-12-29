@@ -633,6 +633,14 @@ fun startService() {
     systemctl("start")
 }
 
+// X workers are children of the running service. A timer or a stale receipt cannot prove they exited.
+fun backendHasWorkers(): Boolean {
+    val pid = run("systemctl show --property=MainPID --value $service", null, quiet = true).out.trim().toLong()
+    if (pid == 0L) return false
+    val backend = ProcessHandle.of(pid).orElse(null) ?: return false
+    return backend.children().use { children -> children.anyMatch { it.isAlive } }
+}
+
 fun stopForDeploy() {
     val marker = runCatching {
         val invocation = q("systemctl show --property=InvocationID --value $service")
@@ -812,12 +820,24 @@ fun deploy() {
             when (mode) {
                 "runtime" -> {
                     log("✓", "verification passed; runtime systemd unit detected")
-                    withRuntimeLock("runtime swap") {
-                        stopForDeploy()
-                        gradle(":installServer")
-                        startService()
-                        localSmoke()
-                    }
+                    // Leave the shared lock available for server_py and Arcana while an X worker is busy.
+                    do {
+                        if (backendHasWorkers()) {
+                            log("◆", "waiting for backend child processes to finish before restart")
+                            while (backendHasWorkers()) Thread.sleep(5_000)
+                        }
+                        val swapped = withRuntimeLock("runtime swap") {
+                            if (backendHasWorkers()) return@withRuntimeLock false
+                            check(!File("/run/backend-fleet/node-id").exists() || File("/run/backend-fleet/primary").isFile) {
+                                "Fleet ownership changed before backend restart"
+                            }
+                            stopForDeploy()
+                            gradle(":installServer")
+                            startService()
+                            localSmoke()
+                            true
+                        }
+                    } while (!swapped)
                 }
                 "legacy" -> {
                     if (!insideBackendService()) {
