@@ -32,6 +32,7 @@ compose.desktop {
             packageVersion = "1.0.0"
             macOS {
                 bundleID = "net.sdfgsdfg.dashboard.desktop"
+                entitlementsFile.set(project.file("entitlements.plist"))
                 infoPlist {
                     extraKeysRawXml = """
                         <key>NSMicrophoneUsageDescription</key>

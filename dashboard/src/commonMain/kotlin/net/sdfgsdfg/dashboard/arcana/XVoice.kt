@@ -77,6 +77,8 @@ internal class SpeechSpectrum {
     val bands = FloatArray(edges.lastIndex)
     var level by mutableFloatStateOf(0f)
         private set
+    var hasSignal by mutableStateOf(false)
+        private set
 
     fun feed(pcm: ByteArray, start: Int, end: Int) {
         for (i in start until end - 1 step 2) {
@@ -134,6 +136,7 @@ internal class SpeechSpectrum {
             bands[band] += (measured - bands[band]) * if (measured > bands[band]) .79f else .22f
             peak = maxOf(peak, bands[band])
         }
+        if (peak > .015f) hasSignal = true
         level = peak
     }
 }
@@ -198,6 +201,11 @@ internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
         recordingNow = false
         device.stop()
         if (size < 3200) return fail("Hold a little longer to dictate")
+        if (!spectrum.hasSignal) {
+            cancel()
+            message = "No microphone signal. Check input volume and allow microphone access for ARCANA."
+            return
+        }
         pending = true
         busy = true
         message = "Transcribing…"
@@ -271,7 +279,12 @@ internal fun XVoicePanel(
                                 Offset(x, center.y+half), 1.6.dp.toPx(), StrokeCap.Round)
                         }
                     }
-                    Text(if (listening) "Listening" else "Dictate", fontSize = 12.sp, color = Color(0xFFE6DCED))
+                    val silent = listening && voice.elapsed >= 1 && !voice.spectrum.hasSignal
+                    Text(when {
+                        silent -> "No mic signal"
+                        listening -> "Listening"
+                        else -> "Dictate"
+                    }, fontSize = 12.sp, color = if (silent) gold else Color(0xFFE6DCED))
                     val seconds = voice.elapsed
                     Text(if (listening) "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')} / ${VOICE_CLIP_SECONDS / 60}:00" else "Ctrl Space",
                         color = lavender.copy(alpha = .79f), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
