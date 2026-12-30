@@ -55,8 +55,11 @@ class ArcanaModelOption private constructor(
     val cliModel = if (apiEffort != null) family.selector else wire
     val label = "${family.label} · $effortLabel"
     val pacingProvider = if (family.transport == ArcanaTransport.RPC) "chatgpt" else null
+    val supportsImages = family.transport == ArcanaTransport.RPC || family == ArcanaModelFamily.DEEPSEEK_FLASH
 
     companion object {
+        const val MAX_IMAGES = 6
+        const val MAX_IMAGE_BYTES = 6 * 1024 * 1024
         // This is the wire vocabulary for both Chat layouts, including saved and historic selections.
         private val byFamily: Map<ArcanaModelFamily, List<ArcanaModelOption>> = ArcanaModelFamily.entries.associateWith { family ->
             when (family.transport) {

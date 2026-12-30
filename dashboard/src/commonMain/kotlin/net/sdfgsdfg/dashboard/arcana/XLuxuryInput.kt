@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
@@ -124,6 +125,8 @@ internal fun XLuxuryInput(
     working: Boolean = false,
     mode: XComposerMode = XComposerMode.IDLE,
     voice: XVoice? = null,
+    images: XImages? = null,
+    imagesLocked: Boolean = false,
     onAudioToggle: () -> Unit = {},
     onSend: () -> Unit,
 ) {
@@ -156,7 +159,11 @@ internal fun XLuxuryInput(
         val maxIslandWidth = minOf(maxWidth * 0.9f, maxWidth - targetActionWidth - splitOffset - bleed * 2)
             .coerceAtLeast(0.dp)
         val minIslandWidth = minOf(220.dp, maxIslandWidth)
-        val maxIslandHeight = (maxHeight - bleed * 2).coerceAtLeast(48.dp)
+        val stripHeight by animateDpAsState(
+            if (images?.items.isNullOrEmpty()) 0.dp else 76.dp,
+            spring(stiffness = 320f, dampingRatio = .79f), label = "x-image-space",
+        )
+        val maxIslandHeight = (maxHeight - bleed * 2 - stripHeight).coerceAtLeast(48.dp)
         val maxHorizontalTextInset = maxOf(24.dp, maxIslandWidth * 0.05f)
         val measureCap = (maxIslandWidth - maxHorizontalTextInset * 2).coerceAtLeast(1.dp)
         val textMeasurer = rememberTextMeasurer()
@@ -256,9 +263,13 @@ internal fun XLuxuryInput(
             null
         }
 
+        // Align to the moving text island, excluding the separate action. Its bleed supplies the gap.
+        if (images != null) XImageStrip(images, imagesLocked, Modifier.align(Alignment.TopCenter)
+            .width(islandSize.width).offset(x = -(bubbleSize.width + splitOffset) / 2))
         Box(
             Modifier
                 .align(Alignment.Center)
+                .padding(top = stripHeight.coerceAtLeast(0.dp))
                 .size(shellSize),
         ) {
             if (voice != null && (voice.recordingNow || voice.playing != null)) {

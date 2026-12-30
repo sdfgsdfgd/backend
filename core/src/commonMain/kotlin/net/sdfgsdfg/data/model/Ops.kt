@@ -172,6 +172,7 @@ data class OpsSessionCommandDto(
     @SerialName("index_sync") val indexSync: Boolean? = null,
     @SerialName("arcana_mode") val arcanaMode: OpsArcanaModeDto? = null,
     val sandbox: Boolean? = null,
+    val images: List<String> = emptyList(),
 )
 
 @Serializable

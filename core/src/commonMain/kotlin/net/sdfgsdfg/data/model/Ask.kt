@@ -18,6 +18,7 @@ data class AskRequestDto(
     @SerialName("pace_max_seconds") val paceMaxSeconds: Double? = null,
     @SerialName("session_id") val sessionId: String? = null,
     @SerialName("end_session") val endSession: Boolean = false,
+    @SerialName("image_ticket") val imageTicket: String? = null,
 )
 
 @Serializable

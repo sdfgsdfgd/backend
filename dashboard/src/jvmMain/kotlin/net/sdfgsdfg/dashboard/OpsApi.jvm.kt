@@ -228,11 +228,11 @@ internal actual fun connectOpsSocket(
 
     fun send(message: OpsSocketMessageDto): Boolean {
         val current = socket.get()?.takeUnless { it.isOutputClosed } ?: return false
-        val payload = runCatching { dashboardJson.encodeToString(message) }.getOrNull() ?: return false
         val queued = synchronized(sendLock) {
-            sendTail = sendTail.handle { _, _ -> Unit }.thenCompose {
+            // Keep multi-megabyte image serialization off the Compose event thread and preserve FIFO.
+            sendTail = sendTail.handle { _, _ -> Unit }.thenComposeAsync {
                 if (socket.get() === current && !current.isOutputClosed) {
-                    current.sendText(payload, true).toCompletableFuture()
+                    current.sendText(dashboardJson.encodeToString(message), true).toCompletableFuture()
                         .orTimeout(opsSocketSendTimeoutSeconds, TimeUnit.SECONDS)
                 }
                 else CompletableFuture.failedFuture(IllegalStateException("Ops socket changed before send"))

@@ -1,5 +1,6 @@
 package net.sdfgsdfg
 
+import com.google.protobuf.ByteString
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,7 @@ import net.sdfgsdfg.data.model.GENERAL_REPOSITORY_ID
 import net.sdfgsdfg.data.model.OpsAgentDto
 import net.sdfgsdfg.data.model.OpsArcanaModeDto
 import net.sdfgsdfg.data.model.ArcanaModelOption
+import net.sdfgsdfg.data.model.ArcanaTransport
 import net.sdfgsdfg.data.model.OpsPacingProfileDto
 import net.sdfgsdfg.data.model.OpsSessionActionDto
 import net.sdfgsdfg.data.model.OpsSessionCauseDto
@@ -83,6 +85,10 @@ private const val terminalRuntimeReplayGraceMs = 15 * 60_000L
 private const val arcanaEventPrefix = "@@ARCANA_EVENT_V1@@"
 private const val modelFileEnv = "ARCANA_MODEL_FILE"
 
+// Idempotency receipts must distinguish two crops of the same prompt without retaining pixels.
+private fun OpsSessionCommandDto.receipt() = if (images.isEmpty()) this
+    else copy(images = images.map { stableWorkspaceHash(it, 64) })
+
 internal fun interface OpsSessionCommandHandler {
     suspend fun handle(
         principal: OpsSocketPrincipal,
@@ -130,6 +136,33 @@ internal class OpsSessionService(
             ?.let { ArcanaModelOption.fromWire(it)?.wire }
         private val processReady = CompletableDeferred<OpsAgentProcess>()
         val requestId get() = request.requestId
+        val uploads = ConcurrentHashMap<String, List<ByteString>>()
+
+        // Keep GPT bytes inside the owner session. Only a single-use reference crosses /api/ask.
+        fun media(images: List<String>): JsonObject? {
+            if (images.isEmpty()) return null
+            val model = ArcanaModelOption.fromWire(nextModel)
+            require(agent == OpsAgentDto.ARCANA && model?.supportsImages == true && !requestId.startsWith("ticket-")) {
+                "Images require ChatGPT or DeepSeek Flash"
+            }
+            require(images.size <= ArcanaModelOption.MAX_IMAGES &&
+                images.sumOf { it.length.toLong() } <= ArcanaModelOption.MAX_IMAGE_BYTES * 4 / 3 + 24) {
+                "Attach up to six images totaling 6 MiB"
+            }
+            val bytes = images.map { encoded ->
+                require(encoded.startsWith("iVBORw0KGgo") || encoded.startsWith("/9j/")) { "Expected PNG or JPEG" }
+                ByteString.copyFrom(Base64.getDecoder().decode(encoded))
+            }
+            require(bytes.sumOf { it.size() } <= ArcanaModelOption.MAX_IMAGE_BYTES) { "Images exceed 6 MiB" }
+            return buildJsonObject {
+                if (model.family.transport == ArcanaTransport.RPC) {
+                    require(uploads.size < 2) { "Wait for the previous upload to finish" }
+                    val ticket = "$id/${UUID.randomUUID()}"
+                    uploads[ticket] = bytes
+                    put("image_ticket", ticket)
+                } else put("images", JsonArray(images.map(::JsonPrimitive)))
+            }
+        }
 
         fun attach(process: OpsAgentProcess) {
             this.process = process
@@ -148,6 +181,7 @@ internal class OpsSessionService(
             text: String? = null,
             exitCode: Int? = null,
         ) {
+            if (exitCode != null) uploads.clear()
             record(OpsSessionEventKindDto.LIFECYCLE, OpsSessionChannelDto.SYSTEM, text, exitCode) {
                 if (!nativeSessionId.isNullOrBlank() && (agent != OpsAgentDto.ARCANA || sessionId == null)) sessionId = nativeSessionId
                 if (exitCode != null && (endCause != null || exitCode != 0 || stopTrigger != null)) {
@@ -189,6 +223,7 @@ internal class OpsSessionService(
         }
 
         suspend fun fail(text: String) {
+            uploads.clear()
             record(OpsSessionEventKindDto.ERROR, OpsSessionChannelDto.STDERR, text) {
                 state = OpsSessionStateDto.FAILED
                 endCause = OpsSessionCauseDto("backend", "launch_failed", phase = "startup", detail = text)
@@ -197,14 +232,26 @@ internal class OpsSessionService(
         }
 
         private val acceptedInputs = LinkedHashMap<String, String>()
-        suspend fun input(text: String, inputId: String) = commandLock.withLock {
+        suspend fun input(text: String, inputId: String, images: List<String>) = commandLock.withLock {
             require(!requestId.startsWith("ticket-")) { "Ticket runs use the saved issue as input" }
+            val digest = stableWorkspaceHash(text) + images.joinToString("") { stableWorkspaceHash(it) }
             val prior = acceptedInputs[inputId]
             if (prior != null) {
-                require(prior == stableWorkspaceHash(text)) { "Input id reused with different text" }
+                require(prior == digest) { "Input id reused with different content" }
             } else {
-                target().input(text)
-                acceptedInputs[inputId] = stableWorkspaceHash(text)
+                val process = target()
+                if (images.isEmpty()) process.input(text)
+                else {
+                    require(text.isNotBlank()) { "Image input needs a message" }
+                    val attached = requireNotNull(media(images))
+                    try {
+                        process.input(text, attached)
+                    } catch (e: Throwable) {
+                        attached.text("image_ticket")?.let(uploads::remove)
+                        throw e
+                    }
+                }
+                acceptedInputs[inputId] = digest
                 if (acceptedInputs.size > 256) acceptedInputs.remove(acceptedInputs.keys.first())
                 stream(OpsSessionChannelDto.STDIN, text)
             }
@@ -352,6 +399,7 @@ internal class OpsSessionService(
 
     private val closed = AtomicBoolean()
     private val runtimes = ConcurrentHashMap<String, Runtime>()
+    fun takeImages(ticket: String) = runtimes[ticket.substringBefore('/')]?.uploads?.remove(ticket)
     private val adapters = adapters ?: mapOf(
         OpsAgentDto.ARCANA to ArcanaAgentAdapter(scope),
         OpsAgentDto.CODEX to CodexAgentAdapter(scope),
@@ -371,7 +419,7 @@ internal class OpsSessionService(
                 OpsSessionActionDto.INPUT -> {
                     val text = command.text ?: error("Session input is missing")
                     require(text.length <= sessionInputLimit) { "Session input exceeds $sessionInputLimit characters" }
-                    runtime(principal, command).input(text, command.requestId)
+                    runtime(principal, command).input(text, command.requestId, command.images)
                 }
                 OpsSessionActionDto.SELECT_MODEL -> runtime(principal, command)
                     .selectModel(command.model, command.requestId)
@@ -496,7 +544,7 @@ internal class OpsSessionService(
     ) {
         check(!closed.get()) { "Session service is closed" }
         runtimes.values.firstOrNull { it.viewerId == principal.viewer.userId && it.requestId == command.requestId }?.let { existing ->
-            require(existing.request == command) { "Session request id was reused with different content" }
+            require(existing.request == command.receipt()) { "Session request id was reused with different content" }
             existing.replay(0, emit)
             return
         }
@@ -509,6 +557,7 @@ internal class OpsSessionService(
             command.arcanaMode == OpsArcanaModeDto.GENERAL)
         val workspace = if (general) generalWorkspace(principal.viewer.userId).apply { mkdirs() } else File(selected.getPath()).canonicalFile
         val initialInput = command.text.orEmpty()
+        require(command.images.isEmpty() || initialInput.isNotBlank()) { "Image input needs a message" }
         if (!resume) require(initialInput.isNotBlank()) { "Describe the first turn before creating a session" }
         val nativeSessionId = command.sessionId?.takeIf(String::isNotBlank)
         val resumedSession = if (resume) {
@@ -528,9 +577,10 @@ internal class OpsSessionService(
             title = initialInput.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank {
                 resumedSession?.title ?: "Resume ${agent.name.lowercase()}"
             },
-            request = command,
+            request = command.receipt(),
             emit = emit,
         )
+        val media = runtime.media(command.images)
         runtimes[runtime.id] = runtime
         runtime.lifecycle(OpsSessionStateDto.STARTING, text = if (resume) "Resuming ${agent.name.lowercase()} session…" else "Creating ${agent.name.lowercase()} session…")
         scope.launch {
@@ -543,6 +593,7 @@ internal class OpsSessionService(
                         if (general) OpsArcanaModeDto.GENERAL else command.arcanaMode ?: OpsArcanaModeDto.WORKSPACE,
                         command.sandbox != false, runtime.id, ticket,
                         if (general) generalWorkspace(principal.viewer.userId) else null,
+                        media,
                     ),
                     runtime::stream,
                     runtime::structured,
@@ -617,10 +668,12 @@ internal data class OpsAgentLaunch(
     val runtimeId: String? = null,
     val ticket: TicketRun? = null,
     val generalHome: File? = null,
+    val media: JsonObject? = null,
 )
 
 internal interface OpsAgentProcess {
     suspend fun input(text: String)
+    suspend fun input(text: String, media: JsonObject): Unit = error("This agent cannot accept images")
     suspend fun selectModel(model: String): Unit = error("No live Arcana model selection is available")
     suspend fun interrupt()
     suspend fun stop()
@@ -702,7 +755,8 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
                 request.paceMaxSeconds?.let { addAll(listOf("--pace-max-seconds", it.toString())) }
             }
             request.resumeSessionId?.let { addAll(listOf("--resume-session", it)) }
-            request.initialInput.takeIf(String::isNotBlank)?.let { addAll(listOf("--query", it)) }
+            if (request.media != null) add("--query-stdio")
+            else request.initialInput.takeIf(String::isNotBlank)?.let { addAll(listOf("--query", it)) }
         }
         val eventToken = UUID.randomUUID().toString().replace("-", "")
         val modelFile = model?.takeIf { request.ticket == null }?.let { Files.createTempDirectory("arcana-model-").resolve("model") }
@@ -730,17 +784,19 @@ private class ArcanaAgentAdapter(private val scope: CoroutineScope) : OpsAgentAd
         val stream = StreamProcess(process, writer, stopped, lifecycle, modelFile)
         val stdout = scope.launch { readCharacters(process.inputStream) { output(OpsSessionChannelDto.STDOUT, it) } }
         val stderr = scope.launch { readArcanaStderr(process.errorStream, eventToken, output, structured) }
+        val resumeId = request.resumeSessionId
         scope.launch {
             val exit = withContext(Dispatchers.IO) { process.waitFor() }
             stream.closeModelFile()
             joinAll(stdout, stderr)
             lifecycle(
                 if (stopped.get()) OpsSessionStateDto.STOPPED else if (exit == 0) OpsSessionStateDto.EXITED else OpsSessionStateDto.FAILED,
-                request.resumeSessionId,
+                resumeId,
                 "Arcana exited with code $exit",
                 exit,
             )
         }
+        request.media?.let { stream.input(request.initialInput, it) }
         lifecycle(OpsSessionStateDto.RUNNING, request.resumeSessionId, "Arcana process attached", null)
         stream
     }
@@ -755,11 +811,14 @@ private class StreamProcess(
 ) : OpsAgentProcess {
     private val writeLock = Mutex()
 
-    override suspend fun input(text: String) = writeLock.withLock {
+    override suspend fun input(text: String) = input(text, JsonObject(emptyMap()))
+
+    override suspend fun input(text: String, media: JsonObject) = writeLock.withLock {
         withContext(Dispatchers.IO) {
             writer.write(buildJsonObject {
                 put("type", "arcana.input.v1")
                 put("text", text)
+                if (media.isNotEmpty()) put("media", media)
             }.toString())
             writer.newLine()
             writer.flush()

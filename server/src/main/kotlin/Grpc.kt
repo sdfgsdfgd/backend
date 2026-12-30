@@ -381,11 +381,18 @@ internal fun Route.grpc(serverPyBridge: ServerPyBridge, opsSocketHub: OpsSocketH
             .setSessionId(body.sessionId.orEmpty())
             .setEndSession(body.endSession)
             .build()
-        val job = serverPyBridge.askJobs.computeIfAbsent(rpcId) {
-            serverPyBridge.startAskJob(rpcId, requestId, req, body.wantTts, application.log)
-        }
-
         call.response.headers.append(ARCANA_RPC_ID_HEADER, rpcId)
+        val job = serverPyBridge.askJobs.compute(rpcId) { _, existing ->
+            if (existing != null) return@compute existing
+            val turn = body.imageTicket?.let { ticket ->
+                val images = opsSocketHub.takeImages(ticket) ?: return@compute null
+                req.toBuilder().addAllImages(images).build()
+            } ?: req
+            serverPyBridge.startAskJob(rpcId, requestId, turn, body.wantTts, application.log)
+        } ?: return@post call.respondText(
+            """{"error":"attachment_missing","detail":"Image upload expired. Reattach the images and send again."}""",
+            ContentType.Application.Json, HttpStatusCode.Conflict,
+        )
         call.response.headers.append("X-Backend-Ask-Id", job.backendId)
         try {
             call.respondWithHeartbeat(ContentType.Application.Json, " \n", flow {

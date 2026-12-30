@@ -250,6 +250,7 @@ internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
 @Composable
 internal fun XVoicePanel(
     voice: XVoice, speak: String, enabled: Boolean, onToggle: () -> Unit, onCancel: () -> Unit,
+    onAttach: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(22.dp)
     val lavender = Color(0xFFC7AFDA)
@@ -262,6 +263,10 @@ internal fun XVoicePanel(
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (onAttach != null && !voice.active && !voice.hasRetry) {
+                Text("+  Image", Modifier.clickable(role = Role.Button, onClick = onAttach).padding(10.dp),
+                    color = gold, fontSize = 12.sp)
+            }
             if (listening || enabled && voice.message.isBlank()) {
                 Row(
                     Modifier.then(if (listening) Modifier else Modifier.clickable(role = Role.Button, onClick = onToggle))
