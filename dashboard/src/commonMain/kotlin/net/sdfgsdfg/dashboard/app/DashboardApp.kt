@@ -374,7 +374,7 @@ fun DashboardApp(
                                         OpsSocketMessageDto("session_command", sessionCommand = command),
                                     ) == true
                                 },
-                                header = { context ->
+                                header = { audio, context ->
                                     Header(
                                         selectedTab = visibleTab,
                                         tabs = availableTabs,
@@ -384,6 +384,7 @@ fun DashboardApp(
                                         onViewerChanged = ::refreshViewer,
                                         tabMotion = tabMotion,
                                         xContext = context,
+                                        xAudio = audio,
                                     )
                                 },
                                 modifier = Modifier.fillMaxSize(),

@@ -4,9 +4,17 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,9 +22,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.innerShadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.asComposeShader
+import androidx.compose.ui.graphics.shadow.Shadow
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
@@ -24,6 +35,7 @@ import org.jetbrains.skia.RuntimeEffect
 import org.jetbrains.skia.RuntimeShaderBuilder
 import org.jetbrains.skia.SamplingMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.io.encoding.Base64
@@ -34,6 +46,8 @@ import kotlin.math.pow
 import kotlin.math.log10
 import kotlin.math.exp
 import kotlin.math.roundToInt
+import kotlinx.serialization.json.JsonPrimitive
+import net.sdfgsdfg.data.model.OpsStructuredEventDto
 import net.sdfgsdfg.data.model.OpsVoiceDto
 import net.sdfgsdfg.data.model.VOICE_BYTES_PER_SECOND
 import net.sdfgsdfg.data.model.VOICE_CLIP_SECONDS
@@ -58,8 +72,12 @@ internal fun voicePassages(text: String): List<String> {
         var end = minOf(prefix.size, VOICE_PASSAGE_BYTES)
         while (end < prefix.size && prefix[end].toInt() and 0xc0 == 0x80) end--
         val full = prefix.decodeToString(0, end)
-        val split = if (full.length == remaining.length) full.length
-            else full.indexOfLast(Char::isWhitespace).takeIf { it > 0 } ?: full.length
+        val split = if (full.length == remaining.length) full.length else {
+            val sentence = (full.lastIndex downTo full.length / 2).firstOrNull {
+                full[it].isWhitespace() && (full[it] == '\n' || full[it - 1] in ".!?。！？")
+            }
+            sentence ?: full.indexOfLast(Char::isWhitespace).takeIf { it > 0 } ?: full.length
+        }
         result += remaining.take(split).trim()
         remaining = remaining.drop(split).trimStart()
     }
@@ -156,6 +174,13 @@ internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
         private set
     var playing by mutableStateOf<ByteArray?>(null)
         private set
+    var narrating by mutableStateOf(false)
+        private set
+    var fetching by mutableStateOf(false)
+        private set
+    private val passages = ArrayDeque<String>()
+    private var prepared: ByteArray? = null
+    private var lastRound = -1
     val elapsed get() = size / VOICE_BYTES_PER_SECOND
     val hasRetry get() = pending && !busy
     val active get() = recordingNow || busy
@@ -170,6 +195,11 @@ internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
         size = 0
         spectrum = SpeechSpectrum()
         playing = null
+        narrating = false
+        fetching = false
+        passages.clear()
+        prepared = null
+        lastRound = -1
         message = ""
     }
 
@@ -221,35 +251,117 @@ internal class XVoice(private val device: VoiceDevice = voiceDevice()) {
         }, { if (generation == token) fail(it) })
     }
 
-    fun speak(text: String) {
-        cancel()
+    fun toggleNarration(current: OpsStructuredEventDto?) {
+        if (narrating) return cancel()
+        if (active || hasRetry) return
+        message = ""
+        narrating = true
+        current?.let(::enqueue)
+    }
+
+    fun enqueue(response: OpsStructuredEventDto) {
+        if (!narrating || response.type != "agent_response") return
+        val round = response.round ?: return
+        if (round <= lastRound) return
+        lastRound = round
+        val text = response.payload["text"] as? JsonPrimitive ?: return
+        if (!text.isString || text.content.isBlank()) return
+        passages.addAll(voicePassages(text.content))
+        advance()
+    }
+
+    // At most one passage ahead of the speaker. Only the audible samples drive VoiceLight.
+    private fun advance() {
         val token = generation
-        val passages = voicePassages(text)
-        fun read(index: Int) {
-            if (token != generation) return
-            if (index == passages.size) return cancel()
-            busy = true
-            message = "Read aloud · ${index + 1}/${passages.size}"
-            val failed: (String) -> Unit = { if (token == generation) fail(it) }
-            requestVoice(OpsVoiceDto(text = passages[index]), { reply ->
+        val failed: (String) -> Unit = {
+            if (token == generation) {
+                cancel()
+                message = it
+            }
+        }
+        if (playing == null) prepared?.let { samples ->
+            prepared = null
+            spectrum = SpeechSpectrum()
+            playing = samples
+            device.play(samples, {
                 if (token == generation) {
-                    if (reply.pcm16.isEmpty()) fail(reply.error ?: "No audio returned")
-                    else runCatching {
-                        val samples = Base64.decode(reply.pcm16)
-                        spectrum = SpeechSpectrum()
-                        playing = samples
-                        device.play(samples, { playing = null; read(index + 1) }, failed)
-                    }.onFailure { fail("Could not play the audio") }
+                    playing = null
+                    advance()
                 }
             }, failed)
         }
-        read(0)
+        if (fetching || prepared != null || passages.isEmpty()) return
+        fetching = true
+        requestVoice(OpsVoiceDto(text = passages.removeFirst()), { reply ->
+            if (token == generation) {
+                fetching = false
+                if (reply.pcm16.isEmpty()) failed(reply.error ?: "No audio returned")
+                else runCatching {
+                    prepared = Base64.decode(reply.pcm16)
+                    advance()
+                }.onFailure { failed("Could not play the audio") }
+            }
+        }, failed)
+    }
+}
+
+@Composable
+internal fun XNarrationButton(voice: XVoice, onToggle: () -> Unit) {
+    val on = voice.narrating
+    val speaking = voice.playing != null
+    val waiting = voice.fetching && !speaking
+    val tone = if (on) Color(0xFFF2CB88) else Color(0xFF99AFBF)
+    val shape = RoundedCornerShape(50)
+    val status = when {
+        speaking -> "Playing"
+        waiting -> "Preparing speech"
+        on -> "On"
+        else -> "Off"
+    }
+    Box(
+        Modifier.size(42.dp).clip(shape)
+            .background(Brush.verticalGradient(listOf(
+                if (on) Color(0xFF473254) else Color(0xFF0A1019),
+                Color(0xFF090E16), if (on) Color(0xFF3F3024) else Color(0xFF1A2630),
+            )))
+            .innerShadow(shape, Shadow(6.dp, offset = DpOffset(0.dp, 2.dp), color = Color.Black, alpha = .65f))
+            .border(1.dp, tone.copy(alpha = if (on) .68f else .32f), shape)
+            .semantics {
+                contentDescription = "Read Arcana rounds aloud"
+                stateDescription = status
+            }
+            .toggleable(on, enabled = !voice.active && !voice.hasRetry, role = Role.Switch) { onToggle() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(22.dp)) {
+            val u = size.minDimension / 24f
+            val stroke = 1.8f * u
+            drawPath(Path().apply {
+                moveTo(2*u, 9*u); lineTo(6*u, 9*u); lineTo(12*u, 4*u)
+                lineTo(12*u, 20*u); lineTo(6*u, 15*u); lineTo(2*u, 15*u); close()
+            }, tone)
+            if (on) {
+                val energy = if (speaking) voice.spectrum.level else 0f
+                for (r in listOf(6f, 10f)) {
+                    val radius = (r + energy) * u
+                    drawArc(tone, -45f, 90f, false, Offset(11*u - radius, center.y - radius),
+                        Size(radius * 2, radius * 2), alpha = if (r == 6f) 1f else .55f + .45f * energy,
+                        style = Stroke(stroke, cap = StrokeCap.Round))
+                }
+            } else {
+                drawLine(tone, Offset(16*u, 10*u), Offset(21*u, 15*u), stroke, StrokeCap.Round)
+                drawLine(tone, Offset(16*u, 15*u), Offset(21*u, 10*u), stroke, StrokeCap.Round)
+            }
+        }
+        if (waiting) androidx.compose.material3.CircularProgressIndicator(
+            Modifier.size(38.dp), color = Color(0xFFC7AFDA), strokeWidth = 1.5.dp,
+        )
     }
 }
 
 @Composable
 internal fun XVoicePanel(
-    voice: XVoice, speak: String, enabled: Boolean, onToggle: () -> Unit, onCancel: () -> Unit,
+    voice: XVoice, enabled: Boolean, onToggle: () -> Unit, onCancel: () -> Unit,
     onAttach: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(22.dp)
@@ -304,9 +416,6 @@ internal fun XVoicePanel(
                 Text(if (voice.active || voice.hasRetry) "Cancel" else "Dismiss",
                     Modifier.clickable(role = Role.Button, onClick = onCancel).padding(10.dp),
                     color = lavender, fontSize = 12.sp)
-            } else if (speak.isNotBlank()) {
-                Text("Read aloud", Modifier.clickable(role = Role.Button) { voice.speak(speak) }.padding(10.dp),
-                    color = gold, fontSize = 12.sp)
             }
         }
     }

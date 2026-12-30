@@ -179,6 +179,7 @@ internal fun Header(
     tabMotion: LiquidTabMotionState,
     tabs: List<DashboardTab> = DashboardTab.entries,
     xContext: (@Composable RowScope.() -> Unit)? = null,
+    xAudio: (@Composable () -> Unit)? = null,
 ) {
     val shellShape = RoundedCornerShape(32.dp)
     BoxWithConstraints(
@@ -189,6 +190,7 @@ internal fun Header(
     ) {
         val full = maxWidth >= 1_430.dp
         val compact = maxWidth < 1_260.dp
+        val compactControls = compact || xAudio != null && maxWidth < 1_510.dp
         val expandedContextWidth = when {
             full -> 660.dp
             !compact -> 548.dp
@@ -284,12 +286,14 @@ internal fun Header(
                     onTabSelected = onTabSelected,
                     xContext = xContext,
                 )
-                Spacer(Modifier.weight(1f))
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    xAudio?.invoke()
+                }
                 OpsHeaderControls(
                     socketState = socketState,
                     viewer = viewer,
                     onViewerChanged = onViewerChanged,
-                    compact = compact,
+                    compact = compactControls,
                 )
             }
         }

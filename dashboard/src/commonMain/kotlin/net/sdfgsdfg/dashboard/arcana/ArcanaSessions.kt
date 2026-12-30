@@ -317,7 +317,11 @@ private val OpsSessionEventDto.xAffectsSessionControl get() = when (kind) {
     OpsSessionEventKindDto.LIFECYCLE,
     OpsSessionEventKindDto.ERROR,
     OpsSessionEventKindDto.PACING_PROFILE -> true
-    OpsSessionEventKindDto.STRUCTURED -> structured?.type in setOf("session_state", "input_accepted", "model")
+    OpsSessionEventKindDto.STRUCTURED -> when (structured?.type) {
+        "agent_response" -> !replay && agent == OpsAgentDto.ARCANA
+        "session_state", "input_accepted", "model" -> true
+        else -> false
+    }
     OpsSessionEventKindDto.STREAM -> false
 }
 
@@ -509,7 +513,7 @@ internal fun ArcanaSessionsTab(
     sendWorkspaceCommand: (OpsWorkspaceCommandDto) -> Boolean,
     sendSessionCommand: (OpsSessionCommandDto) -> Boolean,
     reconnect: () -> Unit,
-    header: @Composable (@Composable RowScope.() -> Unit) -> Unit,
+    header: @Composable ((@Composable () -> Unit)?, @Composable RowScope.() -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val models = remember(modelChecks) {
@@ -585,7 +589,6 @@ internal fun ArcanaSessionsTab(
     var globalSessionRefresh by remember { mutableStateOf(0) }
     var workspaceRebindAttempted by remember { mutableStateOf(false) }
     var selectedSessionKey by remember { mutableStateOf<String?>(null) }
-    var startRequestId by remember { mutableStateOf<String?>(null) }
     var pendingStart by remember { mutableStateOf<OpsSessionCommandDto?>(null) }
     var arcanaSubmitting by remember { mutableStateOf(false) }
     var startRetry by remember { mutableStateOf(0) }
@@ -809,7 +812,7 @@ internal fun ArcanaSessionsTab(
     fun clearComposer() {
         attachments.clear()
         query = TextFieldValue("")
-        voice.cancel()
+        if (!voice.narrating) voice.cancel()
         spacePress = null
     }
 
@@ -818,8 +821,8 @@ internal fun ArcanaSessionsTab(
         if (continuation == null) attachments.clear()
         composerError = null
         arcanaSubmitting = false
-        voice.cancel()
         val targetAgent = XAgent.entries.first { it.wire == summary.agent }
+        if (phase == XPhase.SESSION || targetAgent != selectedAgent || !voice.narrating) voice.cancel()
         selectedAgent = targetAgent
         writeDashboardPref(X_AGENT_PREF, targetAgent.name)
         summary.repositoryId?.let {
@@ -872,11 +875,9 @@ internal fun ArcanaSessionsTab(
             )
             return
         }
-        val requestId = "resume-${Clock.System.now().toEpochMilliseconds()}"
-        startRequestId = requestId
         sessionMessage = "Resuming ${summary.title}…"
         pendingStart = OpsSessionCommandDto(
-            requestId = requestId,
+            requestId = "resume-${Clock.System.now().toEpochMilliseconds()}",
             action = OpsSessionActionDto.RESUME_SESSION,
             text = continuation?.takeIf { summary.agent == OpsAgentDto.ARCANA && it.isNotBlank() },
             attachments = if (continuation != null) attachments.payload else emptyList(),
@@ -1006,7 +1007,6 @@ internal fun ArcanaSessionsTab(
         if (command.agent == OpsAgentDto.ARCANA && command.model != null &&
             models.values.none { choices -> choices.any { it.wire == command.model } }) {
             pendingStart = null
-            startRequestId = null
             composerError = "That model is unavailable. Select a current option above. Your draft is kept."
             return@LaunchedEffect
         }
@@ -1027,6 +1027,11 @@ internal fun ArcanaSessionsTab(
 
     LaunchedEffect(sessionLedger) {
         fun applySessionEvent(event: OpsSessionEventDto) {
+            val response = event.structured
+            if (response?.type == "agent_response") {
+                if (phase == XPhase.SESSION && event.runtimeId == runtimeId) voice.enqueue(response)
+                return
+            }
             val pending = pendingInputCommand
             if (pending != null && pending.requestId == event.requestId) {
                 if (event.structured?.type == "input_accepted") {
@@ -1088,7 +1093,10 @@ internal fun ArcanaSessionsTab(
                     ?: event.sessions.firstOrNull { it.sessionId == nativeSessionCursor }?.xKey
                     ?: (event.sessions.firstOrNull { it.runtimeId != null } ?: event.sessions.firstOrNull())?.xKey
             }
-            if (event.kind == OpsSessionEventKindDto.ERROR && event.requestId in setOf(sessionListRequestId, startRequestId)) {
+            // The runtime keeps its launch request ID on later events, even after we leave it.
+            val launch = pendingStart?.takeIf { it.requestId == event.requestId }
+            if (event.kind == OpsSessionEventKindDto.ERROR && (launch != null ||
+                    sessionListRequestId != null && event.requestId == sessionListRequestId)) {
                 val repo = currentSelectedRepo
                 if ((event.text?.contains("Select and synchronize a repository first") == true ||
                         event.text == "Workspace selection is stale") &&
@@ -1100,8 +1108,8 @@ internal fun ArcanaSessionsTab(
                     sessionMessage = "Reattaching ${repo.name} workspace…"
                     workspaceStatus = XSyncUiState(XSyncStage.INITIALIZING, message = sessionMessage)
                 } else {
-                    if (event.requestId == startRequestId) {
-                        pendingStart?.text?.takeIf { query.text.isBlank() }?.let { query = TextFieldValue(it) }
+                    if (launch != null) {
+                        launch.text?.takeIf { query.text.isBlank() }?.let { query = TextFieldValue(it) }
                         pendingStart = null
                     }
                     sessionMessage = event.text ?: "Session command failed"
@@ -1116,19 +1124,16 @@ internal fun ArcanaSessionsTab(
                     if (updated != current) sessions = sessions.toMutableList().also { it[index] = updated }
                 }
             }
-            if (startRequestId != null && event.requestId == startRequestId && event.runtimeId != null && event.kind != OpsSessionEventKindDto.ERROR) {
-                val firstReceipt = pendingStart != null
-                pendingStart?.let { command ->
-                    if (command.attachments == attachments.payload) {
-                        if (command.text == attachments.message(query.text)) clearComposer() else attachments.clear()
-                    }
+            if (launch != null && event.runtimeId != null && event.kind != OpsSessionEventKindDto.ERROR) {
+                if (launch.attachments == attachments.payload) {
+                    if (launch.text == attachments.message(query.text)) clearComposer() else attachments.clear()
                 }
                 pendingStart = null
                 composerError = null
                 runtimeId = event.runtimeId
                 activeSessionId = event.sessionId
                 phase = XPhase.SESSION
-                if (firstReceipt) globalSessionRefresh++
+                globalSessionRefresh++
             }
             if (event.runtimeId == runtimeId && event.sessionId != null) {
                 activeSessionId = event.sessionId
@@ -1192,6 +1197,7 @@ internal fun ArcanaSessionsTab(
         }
         val requestId = "sync-${repo.id}-${Clock.System.now().toEpochMilliseconds()}"
         syncRequestId = requestId
+        if (phase == XPhase.SESSION) voice.cancel()
         phase = XPhase.WORKSPACE
         clearComposer()
         workspaceId = null
@@ -1235,10 +1241,8 @@ internal fun ArcanaSessionsTab(
                     }
                     return
                 }
-                val requestId = "create-${Clock.System.now().toEpochMilliseconds()}"
-                startRequestId = requestId
                 pendingStart = OpsSessionCommandDto(
-                    requestId = requestId,
+                    requestId = "create-${Clock.System.now().toEpochMilliseconds()}",
                     action = OpsSessionActionDto.CREATE_SESSION,
                     workspaceId = workspace,
                     agent = selectedAgent.wire,
@@ -1259,6 +1263,7 @@ internal fun ArcanaSessionsTab(
                 if (!inputUi.enabled) return
                 if (canResume && choice == null) {
                     val id = activeSessionId ?: return
+                    voice.cancel()
                     phase = XPhase.WORKSPACE
                     workspaceRebindAttempted = false
                     resume(OpsSessionSummaryDto(
@@ -1299,7 +1304,7 @@ internal fun ArcanaSessionsTab(
         }
     }
     LaunchedEffect(phase, runtimeId) {
-        voice.cancel()
+        if (!voice.narrating) voice.cancel()
         pendingInputCommand = null
         inputSent = false
     }
@@ -1346,6 +1351,7 @@ internal fun ArcanaSessionsTab(
     }
     fun resetToRepositories() {
         arcanaSubmitting = false
+        voice.cancel()
         clearComposer()
         selectedRepoId = null
         selectedSessionKey = runtimeId
@@ -1430,7 +1436,7 @@ internal fun ArcanaSessionsTab(
                     else -> false
                 }
                 Key.Escape -> when {
-                    !modified && (voice.active || voice.hasRetry) -> { voice.cancel(); true }
+                    !modified && (voice.active || voice.hasRetry || voice.narrating) -> { voice.cancel(); true }
                     !modified && phase != XPhase.REPOSITORIES -> { back(); true }
                     else -> false
                 }
@@ -1457,7 +1463,14 @@ internal fun ArcanaSessionsTab(
     }
 
     XAttachmentStage(attachments, attachmentDraft && !attachmentLocked, modifier) {
-        header {
+        header(if (selectedAgent == XAgent.ARCANA && !tracking) ({
+            XNarrationButton(voice) {
+                val current = if (phase == XPhase.SESSION) sessionLedger.lastOrNull {
+                    it.runtimeId == runtimeId && it.agent == OpsAgentDto.ARCANA && it.structured?.type == "agent_response"
+                }?.structured else null
+                voice.toggleNarration(current)
+            }
+        }) else null) {
             XSessionTopBar(
                 models = models,
                 status = topStatus,
@@ -1467,6 +1480,7 @@ internal fun ArcanaSessionsTab(
                 selectedAgent = selectedAgent,
                 onAgentSelected = {
                     if (phase != XPhase.SESSION && it != selectedAgent) {
+                        voice.cancel()
                         attachments.clear()
                         selectedAgent = it
                         writeDashboardPref(X_AGENT_PREF, it.name)
@@ -2310,7 +2324,7 @@ private fun XRightStage(
     LaunchedEffect(arcanaSubmitting, projection.activity) {
         if (arcanaSubmitting && projection.activity != null) onArcanaActivityObserved()
     }
-    LaunchedEffect(phase, windowFocused, inputUi.choices.isEmpty()) {
+    LaunchedEffect(phase, windowFocused, inputUi.choices.isEmpty(), voice.narrating) {
         if (windowFocused && inputUi.choices.isEmpty()) {
             withFrameNanos { }
             runCatching { inputFocusRequester.requestFocus() }
@@ -2421,11 +2435,6 @@ private fun XRightStage(
                     }
                 }
             } else {
-                val revision = sessionLedger.presentationRevision(runtimeId)
-                val response = remember(runtimeId, revision) {
-                    sessionLedger.lastOrNull { it.runtimeId == runtimeId && it.structured?.type == "agent_response" }
-                        ?.structured?.payload?.let { it.field("text").ifBlank { it.field("summary") } }.orEmpty()
-                }
                 inputUi.attachmentNotice?.let { message ->
                     Text(message, color = amber, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterHorizontally)
                         .clickable(enabled = inputUi.attachments?.error != null) { inputUi.attachments?.error = null }.padding(5.dp))
@@ -2447,8 +2456,8 @@ private fun XRightStage(
                     onSend = { onSend(null) },
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                 )
-                if (phase != XPhase.REPOSITORIES && (inputUi.canDictate || voice.active || voice.message.isNotBlank() || response.isNotBlank())) {
-                    XVoicePanel(voice, query.text.ifBlank { response }, inputUi.canDictate, onAudioToggle, voice::cancel,
+                if (phase != XPhase.REPOSITORIES && (inputUi.canDictate || voice.active || voice.message.isNotBlank())) {
+                    XVoicePanel(voice, inputUi.canDictate, onAudioToggle, voice::cancel,
                         onAttach = inputUi.attachments?.pick.takeUnless { inputUi.attachmentsLocked })
                 }
             }
