@@ -385,12 +385,12 @@ internal fun Route.grpc(serverPyBridge: ServerPyBridge, opsSocketHub: OpsSocketH
         val job = serverPyBridge.askJobs.compute(rpcId) { _, existing ->
             if (existing != null) return@compute existing
             val turn = body.imageTicket?.let { ticket ->
-                val images = opsSocketHub.takeImages(ticket) ?: return@compute null
-                req.toBuilder().addAllImages(images).build()
+                val files = opsSocketHub.takeAttachments(ticket) ?: return@compute null
+                req.toBuilder().addAllAttachments(files).build()
             } ?: req
             serverPyBridge.startAskJob(rpcId, requestId, turn, body.wantTts, application.log)
         } ?: return@post call.respondText(
-            """{"error":"attachment_missing","detail":"Image upload expired. Reattach the images and send again."}""",
+            """{"error":"attachment_missing","detail":"Upload expired. Reattach the files and send again."}""",
             ContentType.Application.Json, HttpStatusCode.Conflict,
         )
         call.response.headers.append("X-Backend-Ask-Id", job.backendId)

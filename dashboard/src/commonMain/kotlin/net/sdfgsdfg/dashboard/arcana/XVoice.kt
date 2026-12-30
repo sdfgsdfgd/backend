@@ -264,7 +264,7 @@ internal fun XVoicePanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onAttach != null && !voice.active && !voice.hasRetry) {
-                Text("+  Image", Modifier.clickable(role = Role.Button, onClick = onAttach).padding(10.dp),
+                Text("+  Attach", Modifier.clickable(role = Role.Button, onClick = onAttach).padding(10.dp),
                     color = gold, fontSize = 12.sp)
             }
             if (listening || enabled && voice.message.isBlank()) {

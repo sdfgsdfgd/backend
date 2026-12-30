@@ -125,8 +125,8 @@ internal fun XLuxuryInput(
     working: Boolean = false,
     mode: XComposerMode = XComposerMode.IDLE,
     voice: XVoice? = null,
-    images: XImages? = null,
-    imagesLocked: Boolean = false,
+    attachments: XAttachments? = null,
+    attachmentsLocked: Boolean = false,
     onAudioToggle: () -> Unit = {},
     onSend: () -> Unit,
 ) {
@@ -160,7 +160,7 @@ internal fun XLuxuryInput(
             .coerceAtLeast(0.dp)
         val minIslandWidth = minOf(220.dp, maxIslandWidth)
         val stripHeight by animateDpAsState(
-            if (images?.items.isNullOrEmpty()) 0.dp else 76.dp,
+            if (attachments?.items.isNullOrEmpty()) 0.dp else 76.dp,
             spring(stiffness = 320f, dampingRatio = .79f), label = "x-image-space",
         )
         val maxIslandHeight = (maxHeight - bleed * 2 - stripHeight).coerceAtLeast(48.dp)
@@ -264,7 +264,7 @@ internal fun XLuxuryInput(
         }
 
         // Align to the moving text island, excluding the separate action. Its bleed supplies the gap.
-        if (images != null) XImageStrip(images, imagesLocked, Modifier.align(Alignment.TopCenter)
+        if (attachments != null) XAttachmentStrip(attachments, attachmentsLocked, stripHeight, Modifier.align(Alignment.TopCenter)
             .width(islandSize.width).offset(x = -(bubbleSize.width + splitOffset) / 2))
         Box(
             Modifier

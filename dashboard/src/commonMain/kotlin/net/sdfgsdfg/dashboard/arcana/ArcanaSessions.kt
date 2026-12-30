@@ -272,9 +272,9 @@ private data class XInputUi(
     val actionColor: Color = Color.Transparent,
     val enabled: Boolean = true,
     val canDictate: Boolean = false,
-    val images: XImages? = null,
-    val imagesLocked: Boolean = false,
-    val imageNotice: String? = null,
+    val attachments: XAttachments? = null,
+    val attachmentsLocked: Boolean = false,
+    val attachmentNotice: String? = null,
     val notice: XSyncUiState? = null,
     val detail: String? = null,
     val choices: List<XInputChoice> = emptyList(),
@@ -519,7 +519,7 @@ internal fun ArcanaSessionsTab(
     var handledFreshXSignal by remember { mutableStateOf(freshXSignal) }
     var query by remember { mutableStateOf(TextFieldValue("")) }
     val voice = remember { XVoice() }
-    val images = remember { XImages() }
+    val attachments = remember { XAttachments() }
     DisposableEffect(voice) { onDispose { voice.cancel() } }
     var trackedIds by remember { mutableStateOf<Set<Long>?>(null) }
     val tracking = trackedIds != null
@@ -613,7 +613,7 @@ internal fun ArcanaSessionsTab(
                 (query.text.isBlank() || query.text.isSubsequenceOf("${repo.name} ${repo.description} ${repo.language}"))
         }
     }
-    val draft = images.message(query.text)
+    val draft = attachments.message(query.text)
     val composerMode = xComposerMode(draft, voice.recordingNow)
     val selectedRepo = if (tracking) filtered.firstOrNull { it.id == selectedRepoId }
     else if (selectedRepoId == GENERAL_REPOSITORY_ID)
@@ -658,14 +658,14 @@ internal fun ArcanaSessionsTab(
         else -> null
     }
     val canRetry = !connected || composerNotice?.stage == XSyncStage.ERROR || pendingStart != null
-    val imageDraft = selectedAgent == XAgent.ARCANA && !tracking && (phase == XPhase.WORKSPACE ||
+    val attachmentDraft = selectedAgent == XAgent.ARCANA && !tracking && (phase == XPhase.WORKSPACE ||
         phase == XPhase.SESSION && !runtimeView.ticket && (live || canResume) && pendingInput?.choices.isNullOrEmpty())
-    val imageLocked = inputSent || pendingStart != null || images.preparing
-    val imageNotice = when {
-        images.preparing -> "Preparing images…"
-        images.items.isNotEmpty() && modelChangeRequestId != null -> "Waiting for model selection…"
-        images.items.isNotEmpty() && !arcana.model.supportsImages -> "V4 Pro reads text only. Choose Flash or ChatGPT to send images."
-        else -> images.error
+    val attachmentLocked = inputSent || pendingStart != null || attachments.preparing
+    val attachmentNotice = when {
+        attachments.preparing -> "Preparing attachments…"
+        attachments.items.isNotEmpty() && modelChangeRequestId != null -> "Waiting for model selection…"
+        attachments.items.isNotEmpty() && !arcana.model.supportsAttachments -> "V4 Pro reads text only. Choose Flash or ChatGPT to send attachments."
+        else -> attachments.error
     }
     val inputUi = when (phase) {
         XPhase.REPOSITORIES -> XInputUi("Filter repositories · ↑↓ select · Enter open")
@@ -709,11 +709,11 @@ internal fun ArcanaSessionsTab(
         input.copy(
             action = if (!connected) "Reconnect" else if (canRetry) "Retry" else input.action,
             actionColor = if (canRetry) Color(0xFF856321) else input.actionColor,
-            enabled = if (input.choices.isNotEmpty()) input.enabled else !images.preparing && (images.items.isEmpty() || imageNotice == null) &&
+            enabled = if (input.choices.isNotEmpty()) input.enabled else !attachments.preparing && (attachments.items.isEmpty() || attachmentNotice == null) &&
                 (canRetry || input.enabled && composerNotice == null),
-            images = images.takeIf { imageDraft },
-            imagesLocked = imageLocked,
-            imageNotice = imageNotice.takeIf { imageDraft },
+            attachments = attachments.takeIf { attachmentDraft },
+            attachmentsLocked = attachmentLocked,
+            attachmentNotice = attachmentNotice.takeIf { attachmentDraft },
             canDictate = connected && !tracking && !inputSent && pendingStart == null && input.choices.isEmpty() &&
                 (phase == XPhase.WORKSPACE || phase == XPhase.SESSION && !runtimeView.ticket && (live || canResume)),
             notice = composerNotice,
@@ -807,7 +807,7 @@ internal fun ArcanaSessionsTab(
     }
 
     fun clearComposer() {
-        images.clear()
+        attachments.clear()
         query = TextFieldValue("")
         voice.cancel()
         spacePress = null
@@ -815,7 +815,7 @@ internal fun ArcanaSessionsTab(
 
     fun resume(summary: OpsSessionSummaryDto, continuation: String? = null) {
         if (pendingStart != null) { startRetry++; return }
-        if (continuation == null) images.clear()
+        if (continuation == null) attachments.clear()
         composerError = null
         arcanaSubmitting = false
         voice.cancel()
@@ -879,7 +879,7 @@ internal fun ArcanaSessionsTab(
             requestId = requestId,
             action = OpsSessionActionDto.RESUME_SESSION,
             text = continuation?.takeIf { summary.agent == OpsAgentDto.ARCANA && it.isNotBlank() },
-            images = if (continuation != null) images.payload else emptyList(),
+            attachments = if (continuation != null) attachments.payload else emptyList(),
             workspaceId = workspaceId,
             agent = summary.agent,
             sessionId = summary.sessionId,
@@ -1030,8 +1030,8 @@ internal fun ArcanaSessionsTab(
             val pending = pendingInputCommand
             if (pending != null && pending.requestId == event.requestId) {
                 if (event.structured?.type == "input_accepted") {
-                    if (runtimeId == pending.runtimeId && pending.images == images.payload) {
-                        if (images.message(query.text) == pending.text) clearComposer() else images.clear()
+                    if (runtimeId == pending.runtimeId && pending.attachments == attachments.payload) {
+                        if (attachments.message(query.text) == pending.text) clearComposer() else attachments.clear()
                     }
                     inputSent = false
                     pendingInputCommand = null
@@ -1119,8 +1119,8 @@ internal fun ArcanaSessionsTab(
             if (startRequestId != null && event.requestId == startRequestId && event.runtimeId != null && event.kind != OpsSessionEventKindDto.ERROR) {
                 val firstReceipt = pendingStart != null
                 pendingStart?.let { command ->
-                    if (command.images == images.payload) {
-                        if (command.text == images.message(query.text)) clearComposer() else images.clear()
+                    if (command.attachments == attachments.payload) {
+                        if (command.text == attachments.message(query.text)) clearComposer() else attachments.clear()
                     }
                 }
                 pendingStart = null
@@ -1208,8 +1208,8 @@ internal fun ArcanaSessionsTab(
     fun send(choice: String? = null) {
         if (voice.recordingNow) { finishVoice(); return }
         if (voice.busy || inputSent || (tracking && phase != XPhase.REPOSITORIES)) return
-        if (choice == null && (images.preparing || images.items.isNotEmpty() && (!imageDraft || imageNotice != null))) return
-        if (choice == null && images.error != null) { images.error = null; return }
+        if (choice == null && (attachments.preparing || attachments.items.isNotEmpty() && (!attachmentDraft || attachmentNotice != null))) return
+        if (choice == null && attachments.error != null) { attachments.error = null; return }
         if (choice != null && phase != XPhase.SESSION) return
         if (!connected) { reconnect(); return }
         if (phase == XPhase.REPOSITORIES && repositoryStatus.stage == XSyncStage.ERROR) { reconnect(); return }
@@ -1243,7 +1243,7 @@ internal fun ArcanaSessionsTab(
                     workspaceId = workspace,
                     agent = selectedAgent.wire,
                     text = prompt,
-                    images = images.payload,
+                    attachments = attachments.payload,
                     model = arcana.model.wire.takeIf { selectedAgent == XAgent.ARCANA },
                     noPace = arcana.noPace.takeIf { selectedAgent == XAgent.ARCANA && arcana.model.pacingProvider != null },
                     paceMinSeconds = arcana.paceOverride?.first.takeIf { selectedAgent == XAgent.ARCANA && !arcana.noPace },
@@ -1270,12 +1270,12 @@ internal fun ArcanaSessionsTab(
                 if (choice != null && (recoverySubmitted || inputUi.choices.none { it.value == choice })) return
                 if (choice == null && inputUi.choices.isNotEmpty()) return
                 val text = choice ?: draft
-                val payload = if (choice == null) images.payload else emptyList()
-                val command = pendingInputCommand?.takeIf { it.text == text && it.runtimeId == runtime && it.images == payload }
+                val payload = if (choice == null) attachments.payload else emptyList()
+                val command = pendingInputCommand?.takeIf { it.text == text && it.runtimeId == runtime && it.attachments == payload }
                     ?: OpsSessionCommandDto(
                         requestId = "input-${Clock.System.now().toEpochMilliseconds()}",
                         action = OpsSessionActionDto.INPUT, workspaceId = workspaceId,
-                        agent = selectedAgent.wire, runtimeId = runtime, sessionId = activeSessionId, text = text, images = payload,
+                        agent = selectedAgent.wire, runtimeId = runtime, sessionId = activeSessionId, text = text, attachments = payload,
                     )
                 if (!sendSessionCommand(command)) {
                     composerError = "Input was not sent. Your draft is kept. Retry to send it."
@@ -1328,7 +1328,7 @@ internal fun ArcanaSessionsTab(
         })
     }
     fun back() {
-        images.clear()
+        attachments.clear()
         modelChangeRequestId = null
         arcanaSubmitting = false
         voice.cancel()
@@ -1456,7 +1456,7 @@ internal fun ArcanaSessionsTab(
         }
     }
 
-    Column(modifier = modifier.fillMaxSize().xImageDrop(images, imageDraft && !imageLocked)) {
+    XAttachmentStage(attachments, attachmentDraft && !attachmentLocked, modifier) {
         header {
             XSessionTopBar(
                 models = models,
@@ -1467,7 +1467,7 @@ internal fun ArcanaSessionsTab(
                 selectedAgent = selectedAgent,
                 onAgentSelected = {
                     if (phase != XPhase.SESSION && it != selectedAgent) {
-                        images.clear()
+                        attachments.clear()
                         selectedAgent = it
                         writeDashboardPref(X_AGENT_PREF, it.name)
                         nativeSessionCursor = null
@@ -2426,14 +2426,14 @@ private fun XRightStage(
                     sessionLedger.lastOrNull { it.runtimeId == runtimeId && it.structured?.type == "agent_response" }
                         ?.structured?.payload?.let { it.field("text").ifBlank { it.field("summary") } }.orEmpty()
                 }
-                inputUi.imageNotice?.let { message ->
+                inputUi.attachmentNotice?.let { message ->
                     Text(message, color = amber, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterHorizontally)
-                        .clickable(enabled = inputUi.images?.error != null) { inputUi.images?.error = null }.padding(5.dp))
+                        .clickable(enabled = inputUi.attachments?.error != null) { inputUi.attachments?.error = null }.padding(5.dp))
                 }
                 XLuxuryInput(
                     value = query,
-                    images = inputUi.images,
-                    imagesLocked = inputUi.imagesLocked,
+                    attachments = inputUi.attachments,
+                    attachmentsLocked = inputUi.attachmentsLocked,
                     onValueChange = onQueryChanged,
                     placeholder = inputUi.placeholder,
                     focusRequester = inputFocusRequester,
@@ -2449,7 +2449,7 @@ private fun XRightStage(
                 )
                 if (phase != XPhase.REPOSITORIES && (inputUi.canDictate || voice.active || voice.message.isNotBlank() || response.isNotBlank())) {
                     XVoicePanel(voice, query.text.ifBlank { response }, inputUi.canDictate, onAudioToggle, voice::cancel,
-                        onAttach = inputUi.images?.pick.takeUnless { inputUi.imagesLocked })
+                        onAttach = inputUi.attachments?.pick.takeUnless { inputUi.attachmentsLocked })
                 }
             }
         }

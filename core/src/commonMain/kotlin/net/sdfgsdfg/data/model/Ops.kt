@@ -155,6 +155,11 @@ enum class OpsArcanaModeDto {
 }
 
 @Serializable
+data class ArcanaAttachment(val name: String, val data: String) {
+    override fun toString() = "ArcanaAttachment(${data.length} encoded characters)"
+}
+
+@Serializable
 data class OpsSessionCommandDto(
     @SerialName("request_id") val requestId: String,
     val action: OpsSessionActionDto,
@@ -172,7 +177,7 @@ data class OpsSessionCommandDto(
     @SerialName("index_sync") val indexSync: Boolean? = null,
     @SerialName("arcana_mode") val arcanaMode: OpsArcanaModeDto? = null,
     val sandbox: Boolean? = null,
-    val images: List<String> = emptyList(),
+    val attachments: List<ArcanaAttachment> = emptyList(),
 )
 
 @Serializable

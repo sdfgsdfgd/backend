@@ -66,7 +66,13 @@ message AskRequest {
     bool no_pace = 11;
     double pace_min_seconds = 12;
     double pace_max_seconds = 13;
-    repeated bytes images = 14;  // Ordered PNG/JPEG payloads for this turn only.
+    repeated bytes images = 14 [deprecated = true];
+    repeated Attachment attachments = 15;
+}
+
+message Attachment {
+    string name = 1;
+    bytes data = 2;
 }
 
 message PacingRequest {}

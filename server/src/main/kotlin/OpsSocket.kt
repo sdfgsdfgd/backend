@@ -172,7 +172,7 @@ internal class OpsSocketHub(
         if (clients.isNotEmpty()) summaryBroadcastRequests.tryEmit(Unit)
     }
 
-    fun takeImages(ticket: String) = (sessionHandler as? OpsSessionService)?.takeImages(ticket)
+    fun takeAttachments(ticket: String) = (sessionHandler as? OpsSessionService)?.takeAttachments(ticket)
 
     private val ticketLock = Mutex()
     private val activeTickets = ConcurrentHashMap<String, TicketRun>()

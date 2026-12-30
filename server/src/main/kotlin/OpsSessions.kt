@@ -1,6 +1,8 @@
 package net.sdfgsdfg
 
 import com.google.protobuf.ByteString
+import net.sdfgsdfg.data.model.ArcanaAttachment
+import rpc.BotOuterClass.Attachment
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,9 +87,9 @@ private const val terminalRuntimeReplayGraceMs = 15 * 60_000L
 private const val arcanaEventPrefix = "@@ARCANA_EVENT_V1@@"
 private const val modelFileEnv = "ARCANA_MODEL_FILE"
 
-// Idempotency receipts must distinguish two crops of the same prompt without retaining pixels.
-private fun OpsSessionCommandDto.receipt() = if (images.isEmpty()) this
-    else copy(images = images.map { stableWorkspaceHash(it, 64) })
+// Keep content identities in idempotency receipts, never the payloads.
+private fun OpsSessionCommandDto.receipt() = if (attachments.isEmpty()) this
+    else copy(attachments = attachments.map { it.copy(data = stableWorkspaceHash(it.data, 64)) })
 
 internal fun interface OpsSessionCommandHandler {
     suspend fun handle(
@@ -136,31 +138,37 @@ internal class OpsSessionService(
             ?.let { ArcanaModelOption.fromWire(it)?.wire }
         private val processReady = CompletableDeferred<OpsAgentProcess>()
         val requestId get() = request.requestId
-        val uploads = ConcurrentHashMap<String, List<ByteString>>()
+        val uploads = ConcurrentHashMap<String, List<Attachment>>()
 
         // Keep GPT bytes inside the owner session. Only a single-use reference crosses /api/ask.
-        fun media(images: List<String>): JsonObject? {
-            if (images.isEmpty()) return null
+        fun media(files: List<ArcanaAttachment>): JsonObject? {
+            if (files.isEmpty()) return null
             val model = ArcanaModelOption.fromWire(nextModel)
-            require(agent == OpsAgentDto.ARCANA && model?.supportsImages == true && !requestId.startsWith("ticket-")) {
-                "Images require ChatGPT or DeepSeek Flash"
+            require(agent == OpsAgentDto.ARCANA && model?.supportsAttachments == true && !requestId.startsWith("ticket-")) {
+                "Attachments require ChatGPT or DeepSeek Flash"
             }
-            require(images.size <= ArcanaModelOption.MAX_IMAGES &&
-                images.sumOf { it.length.toLong() } <= ArcanaModelOption.MAX_IMAGE_BYTES * 4 / 3 + 24) {
-                "Attach up to six images totaling 6 MiB"
+            require(files.size <= ArcanaModelOption.MAX_ATTACHMENTS &&
+                files.sumOf { it.data.length.toLong() } <= ArcanaModelOption.MAX_ATTACHMENT_BYTES * 4 / 3 + 24) {
+                "Attach up to six files totaling 6 MiB"
             }
-            val bytes = images.map { encoded ->
-                require(encoded.startsWith("iVBORw0KGgo") || encoded.startsWith("/9j/")) { "Expected PNG or JPEG" }
-                ByteString.copyFrom(Base64.getDecoder().decode(encoded))
+            val parts = files.map { (name, encoded) ->
+                require(name.matches(Regex("""[\p{L}\p{N}_ .()-]{1,160}\.(png|jpg|pdf|docx?|pptx?|xlsx?|txt|csv|md|json)"""))) {
+                    "Unsupported attachment name"
+                }
+                val data = Base64.getDecoder().decode(encoded)
+                require(data.isNotEmpty()) { "Empty attachment" }
+                Attachment.newBuilder().setName(name).setData(ByteString.copyFrom(data)).build()
             }
-            require(bytes.sumOf { it.size() } <= ArcanaModelOption.MAX_IMAGE_BYTES) { "Images exceed 6 MiB" }
+            require(parts.sumOf { it.data.size() } <= ArcanaModelOption.MAX_ATTACHMENT_BYTES) { "Files exceed 6 MiB" }
             return buildJsonObject {
                 if (model.family.transport == ArcanaTransport.RPC) {
                     require(uploads.size < 2) { "Wait for the previous upload to finish" }
                     val ticket = "$id/${UUID.randomUUID()}"
-                    uploads[ticket] = bytes
+                    uploads[ticket] = parts
                     put("image_ticket", ticket)
-                } else put("images", JsonArray(images.map(::JsonPrimitive)))
+                } else put("attachments", JsonArray(files.map { file ->
+                    buildJsonObject { put("name", file.name); put("data", file.data) }
+                }))
             }
         }
 
@@ -232,18 +240,18 @@ internal class OpsSessionService(
         }
 
         private val acceptedInputs = LinkedHashMap<String, String>()
-        suspend fun input(text: String, inputId: String, images: List<String>) = commandLock.withLock {
+        suspend fun input(text: String, inputId: String, files: List<ArcanaAttachment>) = commandLock.withLock {
             require(!requestId.startsWith("ticket-")) { "Ticket runs use the saved issue as input" }
-            val digest = stableWorkspaceHash(text) + images.joinToString("") { stableWorkspaceHash(it) }
+            val digest = stableWorkspaceHash(text) + files.joinToString("") { stableWorkspaceHash(it.name + ":" + it.data) }
             val prior = acceptedInputs[inputId]
             if (prior != null) {
                 require(prior == digest) { "Input id reused with different content" }
             } else {
                 val process = target()
-                if (images.isEmpty()) process.input(text)
+                if (files.isEmpty()) process.input(text)
                 else {
-                    require(text.isNotBlank()) { "Image input needs a message" }
-                    val attached = requireNotNull(media(images))
+                    require(text.isNotBlank()) { "Attachments need a message" }
+                    val attached = requireNotNull(media(files))
                     try {
                         process.input(text, attached)
                     } catch (e: Throwable) {
@@ -399,7 +407,7 @@ internal class OpsSessionService(
 
     private val closed = AtomicBoolean()
     private val runtimes = ConcurrentHashMap<String, Runtime>()
-    fun takeImages(ticket: String) = runtimes[ticket.substringBefore('/')]?.uploads?.remove(ticket)
+    fun takeAttachments(ticket: String) = runtimes[ticket.substringBefore('/')]?.uploads?.remove(ticket)
     private val adapters = adapters ?: mapOf(
         OpsAgentDto.ARCANA to ArcanaAgentAdapter(scope),
         OpsAgentDto.CODEX to CodexAgentAdapter(scope),
@@ -419,7 +427,7 @@ internal class OpsSessionService(
                 OpsSessionActionDto.INPUT -> {
                     val text = command.text ?: error("Session input is missing")
                     require(text.length <= sessionInputLimit) { "Session input exceeds $sessionInputLimit characters" }
-                    runtime(principal, command).input(text, command.requestId, command.images)
+                    runtime(principal, command).input(text, command.requestId, command.attachments)
                 }
                 OpsSessionActionDto.SELECT_MODEL -> runtime(principal, command)
                     .selectModel(command.model, command.requestId)
@@ -557,7 +565,7 @@ internal class OpsSessionService(
             command.arcanaMode == OpsArcanaModeDto.GENERAL)
         val workspace = if (general) generalWorkspace(principal.viewer.userId).apply { mkdirs() } else File(selected.getPath()).canonicalFile
         val initialInput = command.text.orEmpty()
-        require(command.images.isEmpty() || initialInput.isNotBlank()) { "Image input needs a message" }
+        require(command.attachments.isEmpty() || initialInput.isNotBlank()) { "Attachments need a message" }
         if (!resume) require(initialInput.isNotBlank()) { "Describe the first turn before creating a session" }
         val nativeSessionId = command.sessionId?.takeIf(String::isNotBlank)
         val resumedSession = if (resume) {
@@ -580,7 +588,7 @@ internal class OpsSessionService(
             request = command.receipt(),
             emit = emit,
         )
-        val media = runtime.media(command.images)
+        val media = runtime.media(command.attachments)
         runtimes[runtime.id] = runtime
         runtime.lifecycle(OpsSessionStateDto.STARTING, text = if (resume) "Resuming ${agent.name.lowercase()} session…" else "Creating ${agent.name.lowercase()} session…")
         scope.launch {
@@ -673,7 +681,7 @@ internal data class OpsAgentLaunch(
 
 internal interface OpsAgentProcess {
     suspend fun input(text: String)
-    suspend fun input(text: String, media: JsonObject): Unit = error("This agent cannot accept images")
+    suspend fun input(text: String, media: JsonObject): Unit = error("This agent cannot accept attachments")
     suspend fun selectModel(model: String): Unit = error("No live Arcana model selection is available")
     suspend fun interrupt()
     suspend fun stop()

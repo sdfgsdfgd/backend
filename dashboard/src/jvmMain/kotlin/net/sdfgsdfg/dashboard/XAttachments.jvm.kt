@@ -19,6 +19,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.*
 import net.sdfgsdfg.data.model.ArcanaModelOption
+import net.sdfgsdfg.data.model.ArcanaAttachment
 import org.jetbrains.skia.*
 import java.awt.FileDialog
 import java.awt.Frame
@@ -33,12 +34,27 @@ import kotlin.math.roundToInt
 
 // Decode once off the event thread. The preview and provider see the same orientation,
 // with local metadata removed and bounded memory on the socket and in the thumbnail row.
-private fun File.prepareImage(): XImage {
+private fun File.prepareAttachment(): XAttachment {
     val max = 20 * 1024 * 1024
-    require(isFile && length() in 1..max.toLong()) { "Choose an image up to 20 MiB." }
+    require(isFile && length() in 1..max.toLong()) { "Choose a file up to 20 MiB." }
     val source = inputStream().use { it.readNBytes(max + 1) }
     require(source.size <= max) { "Image exceeds 20 MiB." }
     val id = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(source))
+    val base = nameWithoutExtension.replace(Regex("""[^\p{L}\p{N}_ .()-]"""), "_").trim().take(108).ifBlank { "file" }
+    fun part(ext: String, bytes: ByteArray) = ArcanaAttachment("$base.$ext", Base64.getEncoder().encodeToString(bytes))
+    val ext = extension.lowercase()
+    val document = ext in setOf("pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx")
+    val plain = ext in setOf("txt", "csv", "md", "json", "log", "py", "kt", "java", "js", "ts", "swift",
+        "rs", "go", "c", "cpp", "h", "sql", "yaml", "yml", "xml", "sh", "toml")
+    if (document || plain) {
+        require(source.size in 1..ArcanaModelOption.MAX_ATTACHMENT_BYTES) { "Documents must be between 1 byte and 6 MiB." }
+        if (plain) {
+            require(!source.contains(0.toByte())) { "Choose a UTF-8 text file." }
+            source.decodeToString(throwOnInvalidSequence = true)
+        }
+        val suffix = if (document || ext in setOf("md", "csv", "json")) ext else "txt"
+        return XAttachment(id, name, null, part(suffix, source))
+    }
     val origin = Data.makeFromBytes(source).use { data ->
         Codec.makeFromData(data).use { codec ->
             require(codec.encodedImageFormat in setOf(EncodedImageFormat.PNG, EncodedImageFormat.JPEG,
@@ -68,21 +84,21 @@ private fun File.prepareImage(): XImage {
             }
         }
         val preview = render(216) { it.toComposeImageBitmap() }
-        val budget = ArcanaModelOption.MAX_IMAGE_BYTES / ArcanaModelOption.MAX_IMAGES
+        val budget = ArcanaModelOption.MAX_ATTACHMENT_BYTES / ArcanaModelOption.MAX_ATTACHMENTS
         for (side in listOf(2400, 1920, 1440, 1024, 720, 480)) {
             val bytes = render(side) { frame ->
                 val png = if (!image.isOpaque || source[0] == 0x89.toByte()) frame.encodeToData(EncodedImageFormat.PNG)?.use { it.bytes } else null
                 if (png != null && (png.size <= budget || !image.isOpaque)) png
                 else requireNotNull(frame.encodeToData(EncodedImageFormat.JPEG, 91)).use { it.bytes }
             }
-            if (bytes.size <= budget) return XImage(id, name, preview, Base64.getEncoder().encodeToString(bytes))
+            if (bytes.size <= budget) return XAttachment(id, name, preview, part(if (bytes[0] == 0x89.toByte()) "png" else "jpg", bytes))
         }
         error("Image could not fit the upload limit.")
     }
 }
 
 @Stable
-private class WaterDrop(val images: XImages, val scope: CoroutineScope, val density: Float) : DragAndDropTarget {
+private class WaterDrop(val attachments: XAttachments, val scope: CoroutineScope, val density: Float) : DragAndDropTarget {
     var origin = Offset.Zero
     var point = Offset.Zero
     var holding by mutableStateOf(false)
@@ -106,26 +122,30 @@ private class WaterDrop(val images: XImages, val scope: CoroutineScope, val dens
     }
 
     fun stage(files: List<File>, drop: Boolean): Boolean {
-        if (files.isEmpty() || images.preparing) return false
-        if (files.size + images.items.size > ArcanaModelOption.MAX_IMAGES) {
-            images.error = "Up to six images per turn. Click to dismiss."
+        if (files.isEmpty() || attachments.preparing) return false
+        if (files.size + attachments.items.size > ArcanaModelOption.MAX_ATTACHMENTS) {
+            attachments.error = "Up to six files per turn. Click to dismiss."
             return false
         }
+        val releasePoint = point + origin
         if (drop) release++
-        images.error = null
-        images.preparing = true
-        images.job = scope.launch {
+        attachments.error = null
+        attachments.preparing = true
+        attachments.job = scope.launch {
             try {
-                val added = withContext(Dispatchers.IO) { files.map { ensureActive(); it.prepareImage() } }
-                val unique = added.distinctBy { it.id }.filter { new -> images.items.none { it.id == new.id } }
-                images.items.addAll(unique)
+                val added = withContext(Dispatchers.IO) { files.map { ensureActive(); it.prepareAttachment() } }
+                val unique = added.distinctBy { it.id }.filter { new -> attachments.items.none { it.id == new.id } }
+                require((attachments.items + unique).sumOf { it.file.data.length / 4 * 3 - it.file.data.takeLast(2).count { c -> c == '=' } }
+                    <= ArcanaModelOption.MAX_ATTACHMENT_BYTES) { "Choose files totaling at most 6 MiB after image resizing." }
+                if (drop && unique.isNotEmpty()) attachments.flight = XAttachments.Flight(releasePoint, unique)
+                attachments.items.addAll(unique)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                images.error = (e.message?.takeIf { e is IllegalArgumentException && it.endsWith('.') }
-                    ?: "Choose a still PNG, JPEG, WebP or GIF.") + " Click to dismiss."
+                attachments.error = (e.message?.takeIf { e is IllegalArgumentException && it.endsWith('.') }
+                    ?: "Choose an image, PDF, Office document or text file.") + " Click to dismiss."
             } finally {
-                images.preparing = false
+                attachments.preparing = false
             }
         }
         return true
@@ -133,16 +153,16 @@ private class WaterDrop(val images: XImages, val scope: CoroutineScope, val dens
 }
 
 @Composable
-internal actual fun Modifier.xImageDrop(images: XImages, enabled: Boolean): Modifier {
+internal actual fun Modifier.xAttachmentDrop(attachments: XAttachments, enabled: Boolean): Modifier {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current.density
-    val water = remember(images, density) { WaterDrop(images, scope, density) }
+    val water = remember(attachments, density) { WaterDrop(attachments, scope, density) }
     val accept by rememberUpdatedState(enabled)
     val effect = remember { RuntimeEffect.makeForShader(WATER) }
     val shader = remember { RuntimeShaderBuilder(effect) }
     DisposableEffect(shader, water) {
-        images.pick = {
-            val dialog = FileDialog(Frame.getFrames().firstOrNull { it.isActive }, "Attach images", FileDialog.LOAD)
+        attachments.pick = {
+            val dialog = FileDialog(Frame.getFrames().firstOrNull { it.isActive }, "Attach files", FileDialog.LOAD)
             try {
                 dialog.isMultipleMode = true
                 dialog.isVisible = true
@@ -151,23 +171,34 @@ internal actual fun Modifier.xImageDrop(images: XImages, enabled: Boolean): Modi
                 dialog.dispose()
             }
         }
-        onDispose { images.pick = null }
+        onDispose { attachments.pick = null }
     }
     DisposableEffect(shader) { onDispose { shader.close(); effect.close() } }
     val lift = remember { Animatable(0f) }
     val wave = remember { Animatable(1f) }
+    // Prime the Metal pipeline with one identity pass when X opens, off the first drag.
+    var priming by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        repeat(2) { withFrameNanos { } }
+        priming = false
+    }
     var center by remember { mutableStateOf(Offset.Zero) }
+    var inertia by remember { mutableStateOf(Offset.Zero) }
     var elapsed by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(water.holding, water.release) {
         if (water.holding) {
             wave.snapTo(1f)
             center = water.point
+            inertia = Offset.Zero
             launch { lift.animateTo(1f, spring(.68f, 245f)) }
             val start = withFrameNanos { it }
             var previous = start
             while (isActive) withFrameNanos { now ->
                 val dt = (now - previous) * 1e-9f
-                center += (water.point - center) * (1f - exp(-dt * 28f))
+                val lag = water.point - center
+                center += lag * (1f - exp(-dt * 28f))
+                val pressure = lag / (lag.getDistance() + 44f * density)
+                inertia += (pressure - inertia) * (1f - exp(-dt * 17f))
                 elapsed = (now - start) * 1e-9f
                 previous = now
             }
@@ -184,10 +215,11 @@ internal actual fun Modifier.xImageDrop(images: XImages, enabled: Boolean): Modi
     return onGloballyPositioned { water.origin = it.positionInRoot() }
         .dragAndDropTarget({ accept && it.awtTransferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor) }, water)
         .graphicsLayer {
-            if (lift.value <= .001f && wave.value >= 1f) {
+            if (!priming && lift.value <= .001f && wave.value >= 1f) {
                 renderEffect = null
             } else {
                 shader.uniform("center", center.x, center.y)
+                shader.uniform("inertia", inertia.x, inertia.y)
                 shader.uniform("extent", size.width, size.height)
                 shader.uniform("scale", density)
                 shader.uniform("lift", lift.value)
@@ -202,6 +234,7 @@ private const val WATER = """
 uniform shader scene;
 uniform float2 center;
 uniform float2 extent;
+uniform float2 inertia;
 uniform float scale;
 uniform float lift;
 uniform float clock;
@@ -217,28 +250,43 @@ half4 main(float2 p) {
     float2 n = v / r;
     float angle = n.x * .62 + n.y * .78;
     float soft = lift * lift;
-    float radius = 74.0 + 3.2 * sin(clock * 2.8) + 2.3 * sin(clock * 2.1 + 3.0 * n.x) * n.y;
+    float velocity = dot(inertia,n);
+    float stretch = 23. * (2. * velocity * velocity - dot(inertia, inertia));
+    float radius = 83. + 2.6 * sin(clock * 2.8) + 2.0 * sin(clock * 2.1 + 3.0 * n.x) * n.y
+                  + stretch - 11. * velocity * velocity * velocity;
     float edge = r - radius;
     float bead = (1.0 - smoothstep(-20., 0., edge)) * lift;
     float rim = exp(-abs(edge + 3.) * .26) * lift;
     float sheen = pow(max(0., -angle), 7.) + .46 * pow(max(0., angle), 12.);
-    float halo = exp(-abs(edge) * .023) * soft;
+    float halo = exp(-abs(edge) * .019) * soft;
     float drift = sin(0.17 * edge - clock * 4.0) * exp(-abs(edge) * .027) * lift;
     float envelope = exp(-abs(front) * .020) * (1. - smoothstep(.38, 1., wave));
     float crest = sin(front * .096) * envelope;
-    float pressure = -min(r * .19, 12.) * bead + 3.6 * rim + 1.6 * drift + 7.6 * crest;
+    float caustic = exp(-abs(front - 10.) * .20) * (1. - smoothstep(.44, 1., wave));
+    float pressure = -min(r * .18, 11.) * bead + 3.2 * rim + 1.6 * drift + 7.6 * crest;
     float2 pos = clamp(p + scale * n * pressure, float2(.5), extent - .5);
     half4 color = scene.eval(pos);
     float3 violet = float3(.43,.26,.76);
     float3 gold = float3(1.,.77,.44);
     float3 tint = mix(violet, gold, smoothstep(-.38, .95, -angle));
     float fade = min(.36, .24 * rim + .19 * halo + .31 * max(-crest, 0.));
-    float light = .065 * halo + .068 * bead + .41 * rim + .11 * drift +
-                  (.24 + .38 * sheen) * max(crest, 0.) + .065 * envelope;
+    float light = .10 * halo + .105 * bead + .54 * rim + .14 * drift +
+                  (.32 + .38 * sheen) * max(crest, 0.) + .075 * envelope + .23 * caustic;
     float glint = exp(-abs(edge + 3.) * .78) * lift;
-    float gloss = (.77 * rim + .28 * glint + .19 * bead * smoothstep(.0, 55., r)) * sheen
-                + .30 * crest * crest * sheen;
-    color.rgb = half3(color.rgb * (1. - fade) + color.a * (light * tint + gloss * float3(1.,.94,.89)));
+    // Grazing reflection, a moving softbox and a narrow caustic on the opposite wall.
+    float2 uv = v / radius;
+    float2 reflection = uv + float2(.39,.53) + .13 * inertia;
+    float lens = reflection.x * .74 + reflection.y * .67;
+    float streak = reflection.y * .74 - reflection.x * .67;
+    float fresnel = exp(-abs(edge + 1.6) * .9) * lift;
+    float highlight = exp(-lens*lens*190. - streak*streak*13.) * bead;
+    float focus = exp(-abs(edge + 10.) * .39) * pow(max(0., angle), 14.) * lift;
+    float gloss = (.65 * rim + .24 * glint + .11 * bead * smoothstep(.0, 55., r)) * sheen
+                + .30 * crest * crest * sheen + .16 * caustic + .16 * fresnel + .40 * highlight + .52 * focus;
+    float3 glow = max(float3(0.), light * tint + gloss * float3(1.,.94,.89));
+    float alpha = min(1., max(max(glow.r, glow.g), glow.b) + fade);
+    color.a += half((1. - color.a) * alpha);
+    color.rgb = half3(min(float3(color.a), color.rgb * (1. - fade) + glow));
     return color;
 }
 """
